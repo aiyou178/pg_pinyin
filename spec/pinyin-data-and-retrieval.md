@@ -174,8 +174,11 @@ The first increment adds opt-in query semantics, without changing defaults:
   `22023`, SQL NULL remains NULL. Limits are 256 original Unicode scalars and
   64 output tokens, with no truncated searches.
 - Complete syllables use token categories 1/3 plus syllabic `m`/`n`. Joined
-  chunks still use a single longest-first path; explicit spaces/apostrophes are
-  authoritative. Automatic ambiguous-path expansion is not part of this work.
+  chunks try the longest-first path first. If that path hits a lexical dead end,
+  suffix reachability selects one complete path within the token budget, preferring
+  the longest viable syllable at each position. It validates tones and treats
+  spaces, apostrophes, and numeric tones as hard chunk boundaries. For example,
+  `tuikuanguize` becomes `tui kuan gui ze`, while `xian` stays a single syllable.
 - New generated-pinyin mode accepts both plain word-hit terms and pipe-bearing
   alternatives, with closed syllable boundaries. Whitespace index expressions
   retain pipe characters; structured queries use the original field as their

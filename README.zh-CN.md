@@ -148,6 +148,7 @@ Rust 后端重编译动态库后使用新连接；独立 SQL 后端重新加载 
 | 模式 | 输入 | 普通字段 pattern |
 | --- | --- | --- |
 | `full` | `xi an` 或 `xi'an` | `xi`、`an` |
+| `full` | `tuikuanguize` | `tui`、`kuan`、`gui`、`ze` |
 | `initials` | `whh` | `w.*`、`h.*`、`h.*` |
 | `initials` | `zh ch sh` | `zh.*`、`ch.*`、`sh.*` |
 | `autocomplete` | `xi a` | `xi`、`a.*` |
@@ -164,8 +165,9 @@ WHERE pinyin @@@ public.sql_pinyin_regex_phrase_mode('xi a', 'autocomplete');
 
 新模式把 `ü`、分解形式、`u:` 和 `v` 统一为 `v`，去掉声调符号，
 数字声调 0-5 和撇号保留为音节边界，例如 `lv4liang2 -> lv liang`。
-`compat` 保留旧 ASCII 切分与前缀行为，并增加上述显式撇号边界。无分隔输入仍使用最长优先切分，
-尚未做语境消歧；`xin gan` 和 `xing an` 应明确给出边界。
+`compat` 使用原有 ASCII 切分与前缀行为，并支持上述显式撇号边界。无分隔输入先按
+最长音节切分。遇到死路时，寻找能覆盖整段输入的较短音节，例如 `tuikuanguize` 可解析成
+`tui kuan gui ze`。`xin gan` 和 `xing an` 都能成立时，用显式分隔来选定边界。
 紧凑首字母按单字母拆分，只有完整的独立 `zh`／`ch`／`sh` 块按双字母声母处理。
 自动补全总是扩展最后一个 token，包括输入末尾带空白的情况。
 合法的末尾音节前缀优先保持完整：`yon -> yon.*`，不拆成 `yo`、`n.*`；
@@ -187,16 +189,15 @@ Rust 普通词级输出不需要这个标志。选择模式不会删减索引内
 ### 独立 SQL Parser
 
 可选的 `sql/word.sql` 使用静态参数化正则聚合处理兼容查询，新模式使用最长
-前缀正则和字符串边界查找，避免逐音节遍历整个词表。仍然每次读取实时
-`pinyin.pinyin_token`，不增加缓存表或 Rust 依赖，也不改变查询范围、边界和
-空查询语义。已有 SQL-only 安装重新加载此文件即可，不需要重建索引：
+前缀正则和字符串边界查找。完整音节回退使用同一份实时 `pinyin.pinyin_token`。
+已有 SQL-only 安装重新加载此文件，即可继续使用已有索引：
 
 ```bash
 psql "$PGURL" -v ON_ERROR_STOP=1 -f sql/word.sql
 ```
 
-共享 tokenizer、Rust API 和版本保持不变。实现约束、回归要求及分开的解析、
-query 构造和端到端 benchmark 见 [SQL parser spec](spec/pinyin-sql-parser-perf.md)。
+实现约束、回归要求及分开的解析、query 构造和端到端 benchmark 见
+[SQL parser spec](spec/pinyin-sql-parser-perf.md)。
 
 本机 PG19 beta4 / pg_search 0.26.1 测量使用 2 万文档、每模式 2 千查询、三轮
 预热测试。下表是同模式新旧三轮中位数的耗时降幅，不跨模式比较：

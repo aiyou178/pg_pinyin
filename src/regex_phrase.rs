@@ -54,22 +54,30 @@ impl AsciiTrie {
 
     #[inline]
     pub(crate) fn longest_match_len(&self, bytes: &[u8]) -> Option<usize> {
+        self.matching_prefix_lengths(bytes).last()
+    }
+
+    #[inline]
+    pub(crate) fn matching_prefix_lengths<'a>(
+        &'a self,
+        bytes: &'a [u8],
+    ) -> impl Iterator<Item = usize> + 'a {
         let mut node = 0usize;
-        let mut best = None;
-        for (idx, &byte) in bytes.iter().enumerate() {
-            if !byte.is_ascii_lowercase() {
-                break;
-            }
-            let child = self.nodes[node].next[(byte - b'a') as usize];
-            if child == 0 {
-                break;
-            }
-            node = child as usize;
-            if self.nodes[node].is_terminal {
-                best = Some(idx + 1);
-            }
-        }
-        best
+        bytes
+            .iter()
+            .enumerate()
+            .map_while(move |(index, &byte)| {
+                if !byte.is_ascii_lowercase() {
+                    return None;
+                }
+                let child = self.nodes[node].next[(byte - b'a') as usize];
+                if child == 0 {
+                    return None;
+                }
+                node = child as usize;
+                Some((index + 1, self.nodes[node].is_terminal))
+            })
+            .filter_map(|(length, is_terminal)| is_terminal.then_some(length))
     }
 
     #[inline]
