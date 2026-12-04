@@ -137,6 +137,76 @@ AS $$
   );
 $$;
 
+CREATE OR REPLACE FUNCTION public.sql_pinyin__recover_full_syllables(
+  value text,
+  inventory_text text,
+  max_syllable_length integer,
+  marked_positions integer[],
+  numeric_tone boolean,
+  token_limit integer
+)
+RETURNS text[]
+LANGUAGE plpgsql
+IMMUTABLE
+STRICT
+PARALLEL SAFE
+AS $$
+DECLARE
+  end_position integer := char_length(value) + 1;
+  tone_prefix integer[] := array_fill(0, ARRAY[end_position]);
+  suffix_tokens integer[] := array_fill(token_limit + 1, ARRAY[end_position]);
+  result text[] := ARRAY[]::text[];
+  start_position integer;
+  next_start integer;
+  token text;
+BEGIN
+  FOREACH start_position IN ARRAY marked_positions LOOP
+    tone_prefix[start_position + 1] := 1;
+  END LOOP;
+  FOR position IN 2..end_position LOOP
+    tone_prefix[position] := tone_prefix[position] + tone_prefix[position - 1];
+  END LOOP;
+
+  -- Find the cheapest complete suffix at each position before selecting
+  -- the longest syllables that leave enough room for the remaining tokens.
+  suffix_tokens[end_position] := 0;
+  FOR position IN REVERSE (end_position - 1)..1 LOOP
+    FOR next_position IN (position + 1)..least(end_position, position + max_syllable_length) LOOP
+      IF suffix_tokens[next_position] < token_limit
+         AND tone_prefix[next_position] - tone_prefix[position] <=
+             (CASE WHEN numeric_tone AND next_position = end_position THEN 0 ELSE 1 END)
+         AND strpos(inventory_text, '|' || substr(value, position, next_position - position) || '|') > 0 THEN
+        suffix_tokens[position] := least(suffix_tokens[position], 1 + suffix_tokens[next_position]);
+      END IF;
+    END LOOP;
+  END LOOP;
+  IF suffix_tokens[1] > token_limit THEN
+    RETURN NULL;
+  END IF;
+
+  start_position := 1;
+  WHILE start_position < end_position LOOP
+    next_start := NULL;
+    FOR next_position IN REVERSE least(end_position, start_position + max_syllable_length)..(start_position + 1) LOOP
+      token := substr(value, start_position, next_position - start_position);
+      IF suffix_tokens[next_position] < token_limit - cardinality(result)
+         AND tone_prefix[next_position] - tone_prefix[start_position] <=
+             (CASE WHEN numeric_tone AND next_position = end_position THEN 0 ELSE 1 END)
+         AND strpos(inventory_text, '|' || token || '|') > 0 THEN
+        result := array_append(result, token);
+        next_start := next_position;
+        EXIT;
+      END IF;
+    END LOOP;
+    IF next_start IS NULL THEN
+      RETURN NULL;
+    END IF;
+    start_position := next_start;
+  END LOOP;
+  RETURN result;
+END;
+$$;
+
 -- Separate mode APIs avoid changing resolution of legacy calls with NULL.
 CREATE OR REPLACE FUNCTION public.sql_pinyin_regex_phrase_patterns_mode(
   value text,
@@ -185,6 +255,9 @@ DECLARE
   resolved_patterns text[];
   validation_remaining text;
   validation_consumed integer;
+  chunk_output_start integer;
+  recovered_tokens text[];
+  recovered_index integer;
 BEGIN
   IF value IS NULL OR mode IS NULL OR generated_pinyin IS NULL THEN
     RETURN NULL;
@@ -278,7 +351,7 @@ BEGIN
   -- The regex engine selects the longest anchored match. Delimited, length-
   -- sorted entries let prefix tests use C string operations instead of loops.
   inventory_text := array_to_string(inventory, '|');
-  IF mode <> 'initials' THEN
+  IF mode <> 'initials' OR true = ANY(numeric_tones) OR true = ANY(chunk_has_tones) THEN
     inventory_pattern := '^(?:' || inventory_text || ')';
   END IF;
   inventory_text := '|' || inventory_text || '|';
@@ -293,6 +366,9 @@ BEGIN
     FOR chunk_index IN 1..cardinality(chunks) LOOP
       remaining := chunks[chunk_index];
       consumed := 0;
+      chunk_output_start := cardinality(patterns);
+      recovered_tokens := NULL;
+      recovered_index := 1;
       WHILE remaining <> '' LOOP
         matched := NULL;
         is_prefix := false;
@@ -306,7 +382,29 @@ BEGIN
             (tone_count = 0 AND substr(inventory_text,
              strpos(inventory_text, '|' || matched) + char_length(matched) + 1,1) <> '|');
         END IF;
-        IF matched IS NULL THEN matched := substring(remaining FROM inventory_pattern); END IF;
+        IF matched IS NULL THEN
+          IF recovered_tokens IS NOT NULL THEN
+            matched := recovered_tokens[recovered_index];
+            recovered_index := recovered_index + 1;
+          ELSE
+            matched := substring(remaining FROM inventory_pattern);
+            IF matched IS NULL AND NOT generated_pinyin THEN
+              recovered_tokens := public.sql_pinyin__recover_full_syllables(
+                chunks[chunk_index], inventory_text, char_length(inventory[1]),
+                ARRAY(SELECT tone_positions[j] FROM generate_subscripts(tone_positions, 1) AS j
+                      WHERE tone_chunks[j] = chunk_index),
+                numeric_tones[chunk_index], 64 - chunk_output_start
+              );
+              IF recovered_tokens IS NOT NULL THEN
+                patterns := patterns[1:chunk_output_start];
+                pattern_chunks := pattern_chunks[1:chunk_output_start];
+                remaining := chunks[chunk_index];
+                consumed := 0;
+                CONTINUE;
+              END IF;
+            END IF;
+          END IF;
+        END IF;
         IF matched IS NOT NULL THEN
           SELECT count(*) INTO tone_count FROM generate_subscripts(tone_positions,1) AS j
           WHERE tone_chunks[j] = chunk_index AND tone_positions[j] > consumed
@@ -326,7 +424,17 @@ BEGIN
             validation_consumed := consumed;
             WHILE validation_remaining <> '' LOOP
               matched := substring(validation_remaining FROM inventory_pattern);
-              IF matched IS NULL THEN RETURN ARRAY[]::text[]; END IF;
+              IF matched IS NULL THEN
+                IF recovered_tokens IS NULL AND public.sql_pinyin__recover_full_syllables(
+                  chunks[chunk_index], inventory_text, char_length(inventory[1]),
+                  ARRAY(SELECT tone_positions[j] FROM generate_subscripts(tone_positions, 1) AS j
+                        WHERE tone_chunks[j] = chunk_index),
+                  numeric_tones[chunk_index], 64
+                ) IS NULL THEN
+                  RETURN ARRAY[]::text[];
+                END IF;
+                EXIT;
+              END IF;
               SELECT count(*) INTO tone_count FROM generate_subscripts(tone_positions,1) AS j
               WHERE tone_chunks[j] = chunk_index AND tone_positions[j] > validation_consumed
                 AND tone_positions[j] <= validation_consumed + char_length(matched);
@@ -394,6 +502,7 @@ BEGIN
     IF mode <> 'initials' OR numeric_tones[chunk_index] OR chunk_has_tones[chunk_index] THEN
       remaining := chunks[chunk_index];
       consumed := 0;
+      chunk_output_start := cardinality(tokens);
       WHILE remaining <> '' LOOP
         matched := NULL;
         -- A valid trailing prefix stays in one position: yon must not become yo+n.
@@ -407,7 +516,20 @@ BEGIN
           matched := substring(remaining FROM inventory_pattern);
         END IF;
         IF matched IS NULL THEN
-          RETURN ARRAY[]::text[];
+          recovered_tokens := public.sql_pinyin__recover_full_syllables(
+            chunks[chunk_index], inventory_text, char_length(inventory[1]),
+            ARRAY(SELECT tone_positions[j] FROM generate_subscripts(tone_positions, 1) AS j
+                  WHERE tone_chunks[j] = chunk_index),
+            numeric_tones[chunk_index],
+            CASE WHEN mode = 'initials' THEN 64 ELSE 64 - chunk_output_start END
+          );
+          IF recovered_tokens IS NULL THEN
+            RETURN ARRAY[]::text[];
+          END IF;
+          IF mode <> 'initials' THEN
+            tokens := tokens[1:chunk_output_start] || recovered_tokens;
+          END IF;
+          EXIT;
         END IF;
         remaining := substr(remaining, char_length(matched) + 1);
         tone_count := 0;

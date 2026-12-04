@@ -244,6 +244,7 @@ overloads of legacy functions. Use a mode matching the user's query intent:
 | Mode | Input | Plain term patterns |
 | --- | --- | --- |
 | `full` | `xi an` or `xi'an` | `xi`, `an` |
+| `full` | `tuikuanguize` | `tui`, `kuan`, `gui`, `ze` |
 | `initials` | `whh` | `w.*`, `h.*`, `h.*` |
 | `initials` | `zh ch sh` | `zh.*`, `ch.*`, `sh.*` |
 | `autocomplete` | `xi a` | `xi`, `a.*` |
@@ -261,11 +262,12 @@ WHERE pinyin @@@ public.sql_pinyin_regex_phrase_mode('xi a', 'autocomplete');
 
 New modes normalize `ü`, decomposed umlauts, `u:` and `v` to `v`, remove tone
 marks, and treat numeric tones 0-5/apostrophes as syllable boundaries (`lv4liang2`
-becomes `lv liang`). `compat` keeps the original ASCII parsing and prefix patterns,
-with the explicit apostrophe boundaries above. Joined
-input still uses longest-first segmentation, not contextual disambiguation;
-use explicit boundaries for `xin gan` versus `xing an`. Compact initials split
-one letter at a time; only a complete explicit `zh`/`ch`/`sh` chunk is a digraph.
+becomes `lv liang`). `compat` uses the original ASCII parsing and prefix patterns
+with the explicit apostrophe boundaries above. Joined syllables use longest-first
+segmentation. If it reaches a dead end, the parser looks for shorter syllables
+that can cover the whole chunk. Use explicit boundaries to choose `xin gan`
+or `xing an` when both parses are valid. Compact initials split one letter at a
+time. A complete explicit `zh`/`ch`/`sh` chunk is a digraph.
 Autocomplete always prefix-expands its final token, even after trailing whitespace.
 A valid final syllable prefix stays whole before greedy splitting: `yon` becomes
 `yon.*`, not `yo`, `n.*`; `niyon` becomes `ni`, `yon.*`.
@@ -292,17 +294,17 @@ so an existing connection does not retain the previously loaded binary.
 ### Standalone SQL Parser
 
 The optional `sql/word.sql` parser uses static regex aggregation for compatibility
-queries and longest-prefix regex/string matching for explicit modes. It still
-reads the live `pinyin.pinyin_token` table on every call; no parser cache table,
-Rust dependency or query-mode/coverage change is introduced. Reload this file to
-update an existing SQL-only installation, without rebuilding an index:
+queries and longest-prefix regex/string matching for explicit modes. The
+complete-syllable fallback also uses the live `pinyin.pinyin_token` table.
+Reload this file to update an existing SQL-only installation and keep using
+its current index:
 
 ```bash
 psql "$PGURL" -v ON_ERROR_STOP=1 -f sql/word.sql
 ```
 
-The shared tokenizer and Rust APIs are unchanged. Null/empty semantics, generated
-patterns, `xi'an`, tone validation and initials remain covered by regressions.
+Regressions cover both backends' generated patterns, `xi'an`, tone validation,
+initials, and complete-syllable recovery.
 The [SQL parser specification](spec/pinyin-sql-parser-perf.md) records the
 implementation and old/new parser, query-construction and BM25 benchmark protocol.
 
@@ -329,9 +331,8 @@ and retained [first-pass trial](benchmarks/sql_parser_first_pass.md).
 
 ### Automatic Query Routing
 
-`auto` is opt-in on the mode-aware APIs. The default `pinyin_regex_phrase` and
-all existing modes keep their behavior. Both backends implement the same policy;
-the SQL backend still runs independently of the Rust extension.
+`auto` is opt-in on the mode-aware APIs. Both backends implement the same policy,
+and the SQL backend runs independently of the Rust extension.
 
 ```sql
 SELECT id FROM voice
@@ -346,7 +347,8 @@ prefix of another syllable stays a prefix, even when itself valid: `xi a` and
 `xi an` use `phrase_prefix`, while `xi ang` is exact. A tone mark or numeric tone
 on the final token indicates completion. Earlier tokens remain exact; only the
 last expands. Apostrophes preserve boundaries, not an assertion that typing has
-finished. Joined spelling still uses longest-first segmentation.
+finished. When longest-first segmentation reaches a dead end, a complete
+syllable path can supply the tokens for automatic routing.
 
 Initials/mixed input that cannot satisfy this grammar falls back to compatibility
 regex patterns, including `whh -> w.* h.* h.*`. Single-token prefixes also stay

@@ -152,7 +152,11 @@ INSERT INTO pinyin_phrase_test.gold VALUES
   (11,'xi an xi an','|xi| |an| |xi| |an|'), (12,'lv liang','|lv| |liang|'),
   (13,'lve liang','|lve| |liang|'), (14,'an an an','|an| |an| |an|'),
   (15,'|xi| |an|','|xi| |an|'), (16,'wu han han','|wu| |han| |han|'),
-  (17,'wu han hang','|wu| |han| |hang|');
+  (17,'wu han hang','|wu| |han| |hang|'),
+  (21,'tui kuang gui ze','|tui| |kuang| |gui| |ze|');
+INSERT INTO pinyin_phrase_test.gold
+SELECT id, public.pinyin_word_romanize(name), public.pinyin_word_romanize(name)
+FROM (VALUES (18,'退款规则'), (19,'退款流程'), (20,'重庆银行')) AS names(id,name);
 CREATE INDEX pinyin_phrase_gold_bm25 ON pinyin_phrase_test.gold USING bm25
 (id,(plain::pdb.whitespace),(mixed::pdb.whitespace)) WITH (key_field='id');
 
@@ -171,6 +175,11 @@ INSERT INTO native_gold VALUES
   ('umlaut with tones','LǛ LIÁNG',NULL,ARRAY[12]),
   ('umlaut numeric colon','lu:4liang2',NULL,ARRAY[12]),
   ('three syllables','wu han han',NULL,ARRAY[16]),
+  ('joined refund rules recover exact sound','tuikuanguize',NULL,ARRAY[18]),
+  ('apostrophe refund rules','tuikuan''guize',NULL,ARRAY[18]),
+  ('joined refund process','tuikuanliucheng',NULL,ARRAY[19]),
+  ('joined Chongqing bank','chongqingyinhang',NULL,ARRAY[20]),
+  ('explicit kuang selects only the near miss','tui kuang gui ze',NULL,ARRAY[21]),
   ('initials are not full syllables','whh',NULL,ARRAY[]::bigint[]),
   ('separator only','''‘’',NULL,ARRAY[]::bigint[]),
   ('empty','',NULL,ARRAY[]::bigint[]),
@@ -206,7 +215,7 @@ SELECT results_eq(
 SELECT results_eq(
   format('SELECT id FROM pinyin_phrase_test.gold WHERE plain @@@ public.pinyin_phrase(%L) ORDER BY id',value),
   format('SELECT id FROM pinyin_phrase_test.gold WHERE plain @@@ public.pinyin_regex_phrase_mode(%L,''full'') ORDER BY id',value),
-  'zero-slop native and unchanged full regex hit parity: ' || label)
+  'zero-slop native and full regex hit parity: ' || label)
 FROM native_gold WHERE COALESCE(slope,0)=0 AND value IS NOT NULL;
 SELECT results_eq(
   format('SELECT id FROM pinyin_phrase_test.gold WHERE plain @@@ public.pinyin_phrase(%L,%s) ORDER BY id',value,slope),

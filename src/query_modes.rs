@@ -239,17 +239,20 @@ fn normalize_chunks(value: &str) -> Option<Vec<Chunk>> {
 fn full_syllable_spans(
     chunk: &Chunk,
     dictionary: &PinyinQueryDictionary,
+    token_limit: usize,
 ) -> Option<Vec<(usize, usize)>> {
     let mut spans = Vec::new();
     let mut position = 0;
 
     while position < chunk.text.len() {
-        let length = dictionary.match_syllable_len(&chunk.text[position..])?;
+        let Some(length) = dictionary.match_syllable_len(&chunk.text[position..]) else {
+            return recover_full_syllable_spans(chunk, dictionary, token_limit);
+        };
         if tone_count(chunk, position, position + length) > 1 {
             return None;
         }
         spans.push((position, position + length));
-        if spans.len() > MAX_OUTPUT_TOKENS {
+        if spans.len() > token_limit {
             return None;
         }
         position += length;
@@ -264,6 +267,60 @@ fn full_syllable_spans(
     Some(spans)
 }
 
+#[cold]
+fn recover_full_syllable_spans(
+    chunk: &Chunk,
+    dictionary: &PinyinQueryDictionary,
+    token_limit: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let length = chunk.text.len();
+    let mut tones = vec![0; length + 1];
+    for &position in &chunk.tone_positions {
+        tones[position + 1] = 1;
+    }
+    for position in 1..=length {
+        tones[position] += tones[position - 1];
+    }
+
+    let candidate_ends = |start: usize| {
+        let tones = &tones;
+        dictionary
+            .trie
+            .matching_prefix_lengths(&chunk.text.as_bytes()[start..])
+            .map(move |width| start + width)
+            .filter(move |&end| {
+                let allowed_tones = usize::from(!chunk.numeric_tone || end != length);
+                tones[end] - tones[start] <= allowed_tones
+            })
+    };
+
+    // Compute the minimum remaining token cost once, then take the longest
+    // viable syllable at each step within the remaining budget.
+    let unreachable = token_limit + 1;
+    let mut suffix_tokens = vec![unreachable; length + 1];
+    suffix_tokens[length] = 0;
+    for start in (0..length).rev() {
+        for end in candidate_ends(start) {
+            suffix_tokens[start] = suffix_tokens[start].min(1 + suffix_tokens[end]);
+        }
+    }
+    if suffix_tokens[0] > token_limit {
+        return None;
+    }
+
+    let mut spans = Vec::with_capacity(suffix_tokens[0]);
+    let mut start = 0;
+    while start < length {
+        let remaining = token_limit - spans.len();
+        let end = candidate_ends(start)
+            .filter(|&end| suffix_tokens[end] < remaining)
+            .last()?;
+        spans.push((start, end));
+        start = end;
+    }
+    Some(spans)
+}
+
 fn tone_count(chunk: &Chunk, start: usize, end: usize) -> usize {
     chunk
         .tone_positions
@@ -272,24 +329,33 @@ fn tone_count(chunk: &Chunk, start: usize, end: usize) -> usize {
         .count()
 }
 
-fn non_final_auto_tokens(
+fn append_auto_full_tokens(
     chunk: &Chunk,
     dictionary: &PinyinQueryDictionary,
-) -> Option<Vec<(String, bool)>> {
-    let spans = full_syllable_spans(chunk, dictionary)?;
-    let mut tokens = Vec::with_capacity(spans.len());
+    final_chunk: bool,
+    tokens: &mut Vec<(String, bool)>,
+) -> Option<()> {
+    let spans = full_syllable_spans(chunk, dictionary, MAX_OUTPUT_TOKENS - tokens.len())?;
     for (start, end) in spans {
         let token = &chunk.text[start..end];
+        let tones = tone_count(chunk, start, end);
+        let final_syllable = end == chunk.text.len();
         // Bare m/n may be an initial; a numeric tone belongs only to this chunk's last span.
         if matches!(token, "m" | "n")
-            && tone_count(chunk, start, end) == 0
-            && !(chunk.numeric_tone && end == chunk.text.len())
+            && !(final_chunk && final_syllable)
+            && tones == 0
+            && !(chunk.numeric_tone && final_syllable)
         {
             return None;
         }
-        tokens.push((token.to_string(), false));
+        let prefix = final_chunk
+            && final_syllable
+            && tones == 0
+            && !chunk.numeric_tone
+            && dictionary.is_proper_prefix(token);
+        tokens.push((token.to_string(), prefix));
     }
-    Some(tokens)
+    Some(())
 }
 
 fn auto_tokens(
@@ -301,20 +367,9 @@ fn auto_tokens(
     for (chunk_index, chunk) in chunks.iter().enumerate() {
         let final_chunk = chunk_index + 1 == chunks.len();
         if !final_chunk || chunk.numeric_tone {
-            let spans = full_syllable_spans(chunk, dictionary)?;
-            for (start, end) in spans {
-                let token = &chunk.text[start..end];
-                // Bare m/n may be an initial; a numeric tone belongs only to this chunk's last span.
-                if matches!(token, "m" | "n")
-                    && (!final_chunk || end != chunk.text.len())
-                    && tone_count(chunk, start, end) == 0
-                    && !(chunk.numeric_tone && end == chunk.text.len())
-                {
-                    return None;
-                }
-                tokens.push((token.to_string(), false));
-            }
+            append_auto_full_tokens(chunk, dictionary, final_chunk, &mut tokens)?;
         } else {
+            let chunk_start = tokens.len();
             let mut position = 0;
             while position < chunk.text.len() {
                 let remainder = &chunk.text[position..];
@@ -328,7 +383,11 @@ fn auto_tokens(
                     tokens.push((remainder.to_string(), prefix));
                     break;
                 }
-                let length = dictionary.match_syllable_len(remainder)?;
+                let Some(length) = dictionary.match_syllable_len(remainder) else {
+                    tokens.truncate(chunk_start);
+                    append_auto_full_tokens(chunk, dictionary, final_chunk, &mut tokens)?;
+                    break;
+                };
                 if tone_count(chunk, position, position + length) > 1 {
                     return None;
                 }
@@ -398,7 +457,7 @@ fn auto_patterns(
     if generated_pinyin {
         if chunks.iter().any(|chunk| {
             (!chunk.tone_positions.is_empty() || chunk.numeric_tone)
-                && full_syllable_spans(chunk, dictionary).is_none()
+                && full_syllable_spans(chunk, dictionary, MAX_OUTPUT_TOKENS).is_none()
         }) {
             return Vec::new();
         }
@@ -423,13 +482,14 @@ fn auto_patterns(
             let chunk_tokens = if final_chunk {
                 auto_tokens(std::slice::from_ref(chunk), dictionary)
             } else {
-                non_final_auto_tokens(chunk, dictionary)
+                let mut tokens = Vec::new();
+                append_auto_full_tokens(chunk, dictionary, false, &mut tokens).map(|()| tokens)
             };
             if let Some(tokens) = chunk_tokens {
                 patterns.extend(tokens.into_iter().map(|(token, prefix)| {
                     if prefix { format!("{token}.*") } else { token }
                 }));
-            } else if full_syllable_spans(chunk, dictionary).is_some() {
+            } else if full_syllable_spans(chunk, dictionary, MAX_OUTPUT_TOKENS).is_some() {
                 patterns.extend(compatibility_patterns(
                     std::slice::from_ref(chunk),
                     false,
@@ -469,19 +529,9 @@ pub fn pinyin_regex_phrase_patterns(
 
     for (chunk_index, chunk) in chunks.iter().enumerate() {
         match mode {
-            QueryMode::Full => {
-                let Some(spans) = full_syllable_spans(chunk, dictionary) else {
-                    return Vec::new();
-                };
-                tokens.extend(
-                    spans
-                        .into_iter()
-                        .map(|(start, end)| (chunk.text[start..end].to_string(), false)),
-                );
-            }
             QueryMode::Initials => {
                 if (!chunk.tone_positions.is_empty() || chunk.numeric_tone)
-                    && full_syllable_spans(chunk, dictionary).is_none()
+                    && full_syllable_spans(chunk, dictionary, MAX_OUTPUT_TOKENS).is_none()
                 {
                     return Vec::new();
                 }
@@ -499,18 +549,12 @@ pub fn pinyin_regex_phrase_patterns(
                     tokens.push((initial.to_string(), true));
                 }
             }
-            QueryMode::Autocomplete => {
-                let final_chunk = chunk_index + 1 == chunks.len();
-                if !final_chunk || chunk.numeric_tone {
-                    let Some(spans) = full_syllable_spans(chunk, dictionary) else {
-                        return Vec::new();
-                    };
-                    tokens.extend(
-                        spans
-                            .into_iter()
-                            .map(|(start, end)| (chunk.text[start..end].to_string(), false)),
-                    );
-                } else {
+            QueryMode::Full | QueryMode::Autocomplete => {
+                let chunk_start = tokens.len();
+                if mode == QueryMode::Autocomplete
+                    && chunk_index + 1 == chunks.len()
+                    && !chunk.numeric_tone
+                {
                     let mut position = 0;
                     while position < chunk.text.len() {
                         let remainder = &chunk.text[position..];
@@ -528,12 +572,26 @@ pub fn pinyin_regex_phrase_patterns(
                             tokens.push((remainder[..length].to_string(), false));
                             position += length;
                         } else {
-                            return Vec::new();
+                            // Retry the whole chunk, including any leading tokens.
+                            tokens.truncate(chunk_start);
+                            break;
                         }
                         if tokens.len() > MAX_OUTPUT_TOKENS {
                             return Vec::new();
                         }
                     }
+                }
+                if tokens.len() == chunk_start {
+                    let Some(spans) =
+                        full_syllable_spans(chunk, dictionary, MAX_OUTPUT_TOKENS - chunk_start)
+                    else {
+                        return Vec::new();
+                    };
+                    tokens.extend(
+                        spans
+                            .into_iter()
+                            .map(|(start, end)| (chunk.text[start..end].to_string(), false)),
+                    );
                 }
             }
             QueryMode::Auto => unreachable!("auto mode is handled before the per-chunk loop"),
@@ -851,6 +909,23 @@ mod tests {
         }
         assert_eq!(patterns("xingan", QueryMode::Full), ["xing", "an"]);
         assert_eq!(patterns("xin gan", QueryMode::Full), ["xin", "gan"]);
+    }
+
+    #[test]
+    fn recovery_prefers_longest_viable_syllables_within_the_remaining_budget() {
+        let dictionary = PinyinQueryDictionary::from_token_csv(
+            "abcdef,1\nabcd,1\nabc,1\ndefg,1\ne,3\nfg,1\na,3\n",
+        );
+        let parse =
+            |value: &str| pinyin_regex_phrase_patterns(value, QueryMode::Full, false, &dictionary);
+
+        assert_eq!(parse("abcdefg"), ["abcd", "e", "fg"]);
+
+        let leading = "a ".repeat(MAX_OUTPUT_TOKENS - 2);
+        let limited = parse(&format!("{leading}abcdefg"));
+        assert_eq!(limited.len(), MAX_OUTPUT_TOKENS);
+        assert_eq!(&limited[MAX_OUTPUT_TOKENS - 2..], ["abc", "defg"]);
+        assert!(parse(&format!("a {leading}abcdefg")).is_empty());
     }
 
     #[test]
