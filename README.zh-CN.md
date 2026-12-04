@@ -13,7 +13,7 @@
 
 ## 兼容性与升级
 
-待发布的 0.0.9 二进制对**运行端 PostgreSQL 和构建头文件**均有最低版本要求：
+0.0.10 二进制对**运行端 PostgreSQL 和构建头文件**均有最低版本要求：
 
 | PostgreSQL 主版本 | 最低版本 |
 | --- | --- |
@@ -27,10 +27,10 @@
 安全修复；用这些头文件构建的二进制不能在更早的小版本上加载。不再支持 PG14。
 源码构建需要 Rust 1.99.1 与 cargo-pgrx 0.20.1。
 
-安装 0.0.9 二进制和升级 SQL 后，从新连接执行：
+安装 0.0.10 软件包后，从新连接执行：
 
 ```sql
-ALTER EXTENSION pg_pinyin UPDATE TO '0.0.9';
+ALTER EXTENSION pg_pinyin UPDATE TO '0.0.10';
 ```
 
 升级保留在线词典和 stored generated 值，词典刷新需单独执行。修改词典后应刷新
@@ -221,12 +221,10 @@ WHERE pinyin @@@ public.pinyin_regex_phrase_mode('xi''an', 'full');
 本项只扩展默认／compat 的输入边界，不改变前缀、首字母、generated-pinyin
 pattern、NULL 行为或函数签名。声调／ü 归一化仍由下述显式模式提供。
 Rust 后端重编译动态库后使用新连接；独立 SQL 后端重新加载 `sql/word.sql`。
-仍属于未发布的 0.0.9，不额外 bump 版本或新增迁移函数。
 
 ### 显式查询模式
 
-开发版本 0.0.9 增加独立的模式接口，不通过可能干扰旧调用的重载实现。
-按用户输入意图选择模式：
+0.0.9 引入独立的模式接口。按用户输入意图选择模式：
 
 | 模式 | 输入 | 普通字段 pattern |
 | --- | --- | --- |
@@ -265,9 +263,7 @@ Rust 普通词级输出不需要这个标志。选择模式不会删减索引内
 
 新模式对不支持的标点、错误声调、超过 256 个 Unicode 字符或 64 个 token
 的输入返回空 pattern 数组／`pdb.empty()`，不截断后搜索。未知模式报 SQLSTATE
-`22023`，SQL NULL 仍保留为 NULL。已有数据库安装新二进制和迁移文件后执行
-`ALTER EXTENSION pg_pinyin UPDATE TO '0.0.9'`；不会覆盖在线词典或 stored generated 值。
-替换 Rust 动态库后，应从新数据库连接执行升级，避免旧连接继续持有已加载的旧库。
+`22023`，SQL NULL 仍保留为 NULL。
 
 ### 独立 SQL Parser
 
@@ -336,12 +332,11 @@ pg_search 0.26.1 对重复 term 加正 slop 时可能复用同一个索引位置
 必须要求相邻重复音节分别出现时使用零 slop；正 slop 不保证出现次数。
 应先启用 pg_search，再安装／升级 pg_pinyin；未启用时安装明确报错的 stub，
 已有 pg_search 但缺少原生构造／slop API 时也明确提示升级，不自动退回 regex
-改变评分。本实现验证目标为 pg_search 0.26.1。安装新动态库和现有未发布
-`0.0.8 → 0.0.9` 迁移后，从新连接升级；不额外 bump version。
+改变评分。集成测试使用 PostgreSQL 18 和 pg_search 0.27.0 验证这些查询。
 
 ## Token 数组与文档批次
 
-未发布的开发版本 0.0.9 对真正的 `text[]` tokenizer 输入直接在 Rust 中读取，移除
+`text[]` tokenizer 输入直接在 Rust 中读取，移除
 原来的 SPI／JSON 中转。旧 `anyelement` 签名、函数 OID 和生成列表达式绑定
 不变，其他可转换输入保留旧 fallback。Token 会去除首尾空白、丢弃空项，
 纯 ASCII 字母数字 token 转小写；NULL token 仍报错。数组维度和下界不改变
@@ -349,7 +344,7 @@ pg_search 0.26.1 对重复 term 加正 slop 时可能复用同一个索引位置
 
 新 `pinyin_word_romanize_batch` 的每个数组项是一个完整的独立文档，不能当作
 单个文档的 token 来拼接。一次显式批次只检查一次在线词典版本，并复用同一份
-词典快照；普通调用仍然每次检查版本。缓存标识还包含元数据行的 `xmin`，避免
+词典快照。普通调用在同一 MVCC 快照和命令状态内复用版本检查。缓存标识还包含元数据行的 `xmin`，避免
 savepoint 回滚后重用版本号时，误命中先前未提交的词典内容。
 后缀词典延续已有的显式缓存清理和基础
 词典版本失效规则。批量函数由 Rust 直接导出，声明为 `STABLE`、`STRICT`、
@@ -376,10 +371,7 @@ CROSS JOIN LATERAL generate_subscripts(documents, 1) AS item(i);
 示例中 `imported_voice.pinyin` 是普通 text 列，不是生成列。应使用有界批次，
 不要把整个导入聚合为一个数组。结果是一维、下界为 1 的数组；多维输入按存储
 顺序展平。SQL NULL 输入返回 NULL，空数组保持为空，NULL 文档项保持原位置；
-空／全 NULL 批次不加载词典。不删减任何词条、拼音输出或索引内容，独立 SQL
-后端不变。安装新动态库和迁移后，从新连接执行
-`ALTER EXTENSION pg_pinyin UPDATE TO '0.0.9'`。目前最新发布版本仍是 0.0.8，
-本次功能合并进现有的 `0.0.8 → 0.0.9` 迁移，不再额外提升版本。
+空／全 NULL 批次跳过词典加载。
 
 ## 生成列用法示例（Raw SQL）
 
@@ -599,15 +591,13 @@ docker build -f docker/Dockerfile.test-trixie -t pg_pinyin/test:trixie \
   .
 ```
 
-构建 PostgreSQL 19 核心测试镜像。等待
-[官方 PG19 正式版镜像发布](https://github.com/docker-library/official-images/pull/22805)
-期间，先用固定的上游 Dockerfile 构建基础镜像，通过 HTTPS 访问 PGDG；
-测试层只添加头文件和工具。
+PostgreSQL 19 核心测试使用
+[官方 PostgreSQL 19.0 镜像](https://hub.docker.com/_/postgres)。
+测试层添加构建头文件和测试工具。
 
 ```bash
-bash scripts/build_pg19_runtime.sh
 docker build -f docker/Dockerfile.test-core-trixie \
-  --build-arg BASE_IMAGE=pg-pinyin-postgres:19.0-trixie \
+  --build-arg BASE_IMAGE=postgres:19.0-trixie \
   --build-arg TARGET_PG_MAJOR=19 -t pg_pinyin/test:pg19 .
 ```
 
@@ -742,10 +732,9 @@ worker。Rust 格式／检查通过，重新生成的词典字节完全一致。
 ### Native 数组与文档批次
 
 独立脚本 `scripts/benchmark_array_batch.py` 在相同的 20,000 个词组上，对比
-真正的 P1 优化前提交 `f1094be` 与当前工作代码。两者都是未发布的 0.0.9 开发
-快照，不是两个已发布版本。先重编译 P1 快照，再安装当前库；两者使用
-相同 Rust 工具链和 release profile。请在测试容器内运行，保证 `pg_config`
-和动态库路径对应服务端文件系统：
+P1 优化前提交 `f1094be` 与后续的 0.0.9 开发快照。请在 `v0.0.9` 源码及其
+测试环境中运行这组历史测试。用同一 Rust 工具链和 release profile 构建
+P1 快照和对照动态库：
 
 ```bash
 export PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config

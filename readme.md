@@ -13,7 +13,7 @@
 
 ## Compatibility And Upgrade
 
-The upcoming 0.0.9 binaries require these minimum versions for **both the runtime
+The 0.0.10 binaries require these minimum versions for **both the runtime
 server and build headers**:
 
 | PostgreSQL major | Minimum version |
@@ -29,10 +29,10 @@ include PostgreSQL's composite-datum security fix; binaries built with these
 headers cannot load on earlier minor releases. PG14 support is removed.
 Source builds require Rust 1.99.1 and cargo-pgrx 0.20.1.
 
-After installing the 0.0.9 binary and migration SQL, use a new connection:
+After installing the 0.0.10 package, run the upgrade from a new connection:
 
 ```sql
-ALTER EXTENSION pg_pinyin UPDATE TO '0.0.9';
+ALTER EXTENSION pg_pinyin UPDATE TO '0.0.10';
 ```
 
 The migration preserves live dictionaries and stored generated values. Dictionary
@@ -234,12 +234,11 @@ prefix matching, initials, generated-pinyin patterns, NULL behavior or function
 signatures. Tone/umlaut normalization remains in the explicit modes below.
 Only the Rust library needs rebuilding for the Rust backend; reload `sql/word.sql`
 for the independent SQL backend. Use a new connection after replacing the library.
-The unreleased 0.0.9 version and existing upgrade migration are unchanged.
 
 ### Explicit Query Modes
 
-Development version 0.0.9 adds separate mode-aware interfaces, not ambiguous
-overloads of legacy functions. Use a mode matching the user's query intent:
+Version 0.0.9 introduced separate mode-aware interfaces. Use a mode matching
+the user's query intent:
 
 | Mode | Input | Plain term patterns |
 | --- | --- | --- |
@@ -285,11 +284,7 @@ No index contents or dictionary coverage are reduced by selecting a query mode.
 New modes reject unsupported punctuation/malformed tones and inputs over 256
 Unicode characters or 64 tokens with an empty pattern array / `pdb.empty()`;
 they never search a truncated prefix. Unknown modes raise SQLSTATE `22023`, and
-SQL NULL inputs remain NULL. Existing installations use
-`ALTER EXTENSION pg_pinyin UPDATE TO '0.0.9'` after installing the new binary and
-migration; live dictionaries and stored generated values are not overwritten.
-Run the upgrade from a new database connection after replacing the Rust library,
-so an existing connection does not retain the previously loaded binary.
+SQL NULL inputs remain NULL.
 
 ### Standalone SQL Parser
 
@@ -427,14 +422,13 @@ guarantee.
 Enable `pg_search` before installing/upgrading `pg_pinyin`. Without it the
 extension installs an error stub; with a `pg_search` lacking the exact native
 constructors/slop wrappers, it installs an actionable upgrade error stub rather
-than silently changing scoring through regex fallback. This path is tested with
-pg_search 0.26.1. Install the new binary and existing unreleased 0.0.8-to-0.0.9
-migration, then upgrade from a new connection. No additional version bump is made.
+than silently changing scoring through regex fallback. The integration tests
+exercise these queries with pg_search 0.27.0 on PostgreSQL 18.
 
 ## Token Arrays and Document Batches
 
 Real `text[]` tokenizer input is read directly in Rust, without SPI/JSON
-serialization. The current development tree also directly invokes eligible
+serialization. Version 0.0.10 also directly invokes eligible
 immutable, parallel-safe casts such as `pdb.icu`, preserving EXECUTE privileges;
 other cast pathways use typed
 SPI without JSON. Existing `anyelement` signatures, function OIDs and
@@ -478,11 +472,7 @@ Use bounded batches rather than aggregating an entire import into one array.
 The result is a one-dimensional array with lower bound 1; multidimensional input
 is flattened in storage order. SQL NULL input returns NULL, an empty array stays
 empty, and NULL document elements are preserved. Empty/all-NULL batches do not
-load dictionaries. No dictionary entries, output representation or index content
-are removed by these optimizations. The independent SQL backend is unchanged.
-Install the new library/migration and upgrade from a new connection with
-`ALTER EXTENSION pg_pinyin UPDATE TO '0.0.9'`. Version 0.0.8 remains the latest
-published release; these changes extend the existing 0.0.8-to-0.0.9 migration.
+load dictionaries.
 
 ## Generated Column Example (Raw SQL)
 
@@ -962,12 +952,10 @@ the unchanged 3,350,528-byte index. Shared-host timing remains exploratory.
 ### Native Arrays and Document Batches
 
 The separate `scripts/benchmark_array_batch.py` harness compares the real
-pre-optimization P1 commit `f1094be` and the current working Rust library on the
-same 20,000 phrases. Both are unreleased 0.0.9 development snapshots, not two
-published releases. Rebuild the P1 snapshot before installing the current library,
-using the same Rust toolchain
-and release profile for both. Run inside the test container so `pg_config` and
-library paths refer to the server's filesystem:
+pre-optimization P1 commit `f1094be` and a later 0.0.9 development snapshot on
+the same 20,000 phrases. Run this historical harness from the `v0.0.9` source
+tree and test environment. Build the P1 snapshot and the comparison library
+with the same Rust toolchain and release profile:
 
 ```bash
 export PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config

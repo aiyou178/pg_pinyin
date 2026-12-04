@@ -97,11 +97,21 @@ jobs:
       - name: List downloaded artifacts
         run: ls -lah dist
 
+      - name: Check for a prepared release draft
+        id: prepared_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          is_draft="$(gh release list --repo "$GITHUB_REPOSITORY" --json tagName,isDraft \
+            | jq -r --arg tag "$TAG_NAME" 'any(.[]; .tagName == $tag and .isDraft)')"
+          echo "is_draft=$is_draft" >> "$GITHUB_OUTPUT"
+
       - name: Publish assets to GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG_NAME }}
-          make_latest: true
+          draft: ${{ steps.prepared_release.outputs.is_draft }}
+          make_latest: ${{ steps.prepared_release.outputs.is_draft != 'true' }}
           files: |
             dist/*.deb
             dist/*.rpm

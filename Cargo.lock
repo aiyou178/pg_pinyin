@@ -420,7 +420,7 @@ checksum = "13c45bb4a6ae1280ec0803b1ef9d3455eb50f01efbbe1447ab020f1d54fba9d8"
 
 [[package]]
 name = "pg_pinyin"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "pgrx",
  "pgrx-tests",

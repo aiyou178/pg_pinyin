@@ -1,6 +1,6 @@
-"""Genuine 0.0.8 -> 0.0.9 native-array/batch upgrades, opt-in via TEST_UPGRADE_DSN.
+"""Genuine 0.0.8 -> 0.0.10 native-array/batch upgrades, opt-in via TEST_UPGRADE_DSN.
 
-Install both release SQL files and the current shared library before running.
+Install both release SQL files, the upgrade chain, and the current shared library.
 Every database is isolated and removed, including after an assertion failure.
 """
 
@@ -14,7 +14,7 @@ from psycopg.conninfo import make_conninfo
 
 
 OLD_VERSION = "0.0.8"
-NEW_VERSION = "0.0.9"
+NEW_VERSION = "0.0.10"
 NEW_SIGNATURES = (
     "public.pinyin_word_romanize_batch(text[])",
     "public.pinyin_word_romanize_batch(text[],text)",
@@ -37,7 +37,7 @@ def plan_nodes(node):
 
 @unittest.skipUnless(
     os.environ.get("TEST_UPGRADE_DSN"),
-    "set TEST_UPGRADE_DSN with genuine 0.0.8/0.0.9 SQL and current library installed",
+    f"set TEST_UPGRADE_DSN with {OLD_VERSION}/{NEW_VERSION} SQL and current library installed",
 )
 class ArrayBatchUpgradeTests(unittest.TestCase):
     @classmethod
@@ -334,7 +334,9 @@ class ArrayBatchUpgradeTests(unittest.TestCase):
                 "WHERE d.adrelid='stored_batch_upgrade_probe'::regclass ORDER BY a.attname"
             ).fetchall()
             self.assertEqual(preserved[2:], (CUSTOM_READING, CUSTOM_READING + " abc"))
-            connection.execute("ALTER EXTENSION pg_pinyin UPDATE TO '0.0.9'")
+            connection.execute(
+                sql.SQL("ALTER EXTENSION pg_pinyin UPDATE TO {}").format(sql.Literal(NEW_VERSION))
+            )
             self.assertEqual(self.version(connection), NEW_VERSION)
             new_oids = self.owned_function_oids(connection)
             self.assertEqual({name: new_oids.get(name) for name in old_oids}, old_oids)

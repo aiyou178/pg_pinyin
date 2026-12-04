@@ -1,7 +1,7 @@
-"""Real 0.0.8 -> 0.0.9 installs/upgrades; opt in with TEST_UPGRADE_DSN.
+"""Real 0.0.8 -> 0.0.10 installs/upgrades; opt in with TEST_UPGRADE_DSN.
 
 The server must already have both version installation SQL files, the upgrade
-SQL file, and the current shared library. This test never synthesizes an old
+SQL chain, and the current shared library. This test never synthesizes an old
 catalog by changing pg_extension.extversion.
 """
 
@@ -15,7 +15,7 @@ from psycopg.conninfo import make_conninfo
 
 
 OLD_VERSION = "0.0.8"
-NEW_VERSION = "0.0.9"
+NEW_VERSION = "0.0.10"
 PATTERNS_SIGNATURE = "public.pinyin_regex_phrase_patterns_mode(text,text,boolean)"
 QUERY_SIGNATURE = "public.pinyin_regex_phrase_mode(text,text,integer,integer,boolean)"
 PHRASE_SIGNATURE = "public.pinyin_phrase(text,integer)"
@@ -37,7 +37,7 @@ def plan_nodes(node):
 
 @unittest.skipUnless(
     os.environ.get("TEST_UPGRADE_DSN"),
-    "set TEST_UPGRADE_DSN after installing genuine 0.0.8 and 0.0.9 SQL files",
+    f"set TEST_UPGRADE_DSN after installing {OLD_VERSION} and {NEW_VERSION} SQL files",
 )
 class QueryModesUpgradeTests(unittest.TestCase):
     @classmethod
@@ -487,13 +487,15 @@ class QueryModesUpgradeTests(unittest.TestCase):
                 "(SELECT count(*) FROM pinyin.pinyin_words)"
             ).fetchone()
             self.assertEqual(preserved[1], CUSTOM_READING)
-            connection.execute("ALTER EXTENSION pg_pinyin UPDATE TO '0.0.9'")
+            connection.execute(
+                sql.SQL("ALTER EXTENSION pg_pinyin UPDATE TO {}").format(sql.Literal(NEW_VERSION))
+            )
             self.assertEqual(self.version(connection), NEW_VERSION)
             new_oids = self.owned_function_oids(connection)
             self.assertEqual({name: new_oids.get(name) for name in old_oids}, old_oids)
             upgraded_legacy_catalog = self.legacy_catalog(connection)
             self.assertEqual(upgraded_legacy_catalog, self.upgraded_legacy_catalog(old_catalog))
-            # The unreleased 0.0.9 also adds the two document-batch functions.
+            # The 0.0.9 migration also adds the two document-batch functions.
             self.assertEqual(len(new_oids), len(old_oids) + len(NEW_SIGNATURES) + 2)
             self.assertEqual(connection.execute(
                 "SELECT public.pinyin_regex_phrase('lunlun', NULL, 4)::text, "
@@ -544,7 +546,9 @@ class QueryModesUpgradeTests(unittest.TestCase):
                             self.assertIsNone(connection.execute("SELECT to_regprocedure(%s)", (signature,)).fetchone()[0])
                         old_oids = self.owned_function_oids(connection)
                         old_catalog = self.legacy_catalog(connection)
-                        connection.execute("ALTER EXTENSION pg_pinyin UPDATE TO '0.0.9'")
+                        connection.execute(
+                            sql.SQL("ALTER EXTENSION pg_pinyin UPDATE TO {}").format(sql.Literal(NEW_VERSION))
+                        )
                         new_oids = self.owned_function_oids(connection)
                         self.assertEqual({name: new_oids.get(name) for name in old_oids}, old_oids)
                         self.assertEqual(self.legacy_catalog(connection), self.upgraded_legacy_catalog(old_catalog))
@@ -585,9 +589,13 @@ class QueryModesUpgradeTests(unittest.TestCase):
                     connection.execute("ALTER FUNCTION pdb.phrase_array(text[]) RENAME TO phrase_array_hidden")
                     if version == NEW_VERSION:
                         connection.execute("DROP EXTENSION pg_pinyin CASCADE")
-                        connection.execute("CREATE EXTENSION pg_pinyin VERSION '0.0.9'")
+                        connection.execute(
+                            sql.SQL("CREATE EXTENSION pg_pinyin VERSION {}").format(sql.Literal(NEW_VERSION))
+                        )
                     else:
-                        connection.execute("ALTER EXTENSION pg_pinyin UPDATE TO '0.0.9'")
+                        connection.execute(
+                            sql.SQL("ALTER EXTENSION pg_pinyin UPDATE TO {}").format(sql.Literal(NEW_VERSION))
+                        )
                     self.assert_mode_catalog(connection, True)
                     with self.assertRaisesRegex(psycopg.errors.FeatureNotSupported, "upgrade pg_search"):
                         connection.execute("SELECT public.pinyin_phrase('xi an')")

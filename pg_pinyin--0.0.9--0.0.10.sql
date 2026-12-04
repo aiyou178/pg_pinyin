@@ -1,0 +1,5 @@
+-- Upgrade pg_pinyin from 0.0.9 to 0.0.10.
+--
+-- The parser and runtime changes are in the shared library and the optional
+-- standalone SQL files. PostgreSQL can advance the extension version using
+-- the existing catalog objects, dictionary tables, and stored values.

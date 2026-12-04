@@ -1,6 +1,6 @@
 [package]
 name = "pg_pinyin"
-version = "0.0.9"
+version = "0.0.10"
 edition = "2024"
 rust-version = "1.99.1"
 description = "Pinyin romanization and search helpers for PostgreSQL"
