@@ -1,0 +1,61 @@
+# Curated MIT-licensed polyphone place, person, and technical domain phrases.
+# Sources: GB/T 2260 PRC administrative division names, standard Mandarin
+# surname/name readings (Modern Chinese Dictionary), and technical domain terms.
+# Format matches mozillazg/phrase-pinyin-data (`word: tone-marked syllables`).
+
+# Polyphone administrative places & landmarks
+莞城: guǎn chéng
+莞城区: guǎn chéng qū
+解州: xiè zhōu
+解县: xiè xiàn
+解州镇: xiè zhōu zhèn
+长乐区: cháng lè qū
+长隆: cháng lóng
+茌平区: chí píng qū
+乐陵: là líng
+乐陵市: là líng shì
+厦大: xià dà
+可敦: kè dūn
+身毒: yuān dú
+
+# Polyphone surnames & notable names
+单田芳: shàn tián fāng
+查良镛: zhā liáng yōng
+任正非: rén zhèng fēi
+仇英: qiú yīng
+解缙: xiè jìn
+区永权: ōu yǒng quán
+盖叫天: gě jiào tiān
+纪晓岚: jǐ xiǎo lán
+朴树: pǔ shù
+呼延: hū yán
+万俟卨: mò qí xiè
+繁钦: pó qīn
+乐羊: yuè yáng
+缪荃孙: miào quán sūn
+逄萌: páng méng
+种师道: chóng shī dào
+查慎行: zhā shèn xíng
+
+# Computing, database & search domain terms
+下载量: xià zǎi liàng
+负载均衡: fù zài jūn héng
+回调: huí diào
+重载函数: chóng zǎi hán shù
+方法重载: fāng fǎ chóng zǎi
+运算符重载: yùn suàn fú chóng zǎi
+行锁: háng suǒ
+行级锁: háng jí suǒ
+表锁: biǎo suǒ
+分词器: fēn cí qì
+倒排索引: dào pái suǒ yǐn
+向量检索: xiàng liàng jiǎn suǒ
+事务隔离: shì wù gé lí
+并发控制: bìng fā kòng zhì
+只读事务: zhǐ dú shì wù
+并行扫描: bìng xíng sǎo miáo
+主键冲突: zhǔ jiàn chōng tū
+校验和: jiào yàn hé
+调优: tiáo yōu
+参数调优: cān shù tiáo yōu
+调度器: diào dù qì

@@ -1,3 +1,5 @@
+use crate::english;
+use crate::frozen_dict::{FrozenCharDict, FrozenWordHash, FrozenWordTrie};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -7,6 +9,7 @@ const CJK_LEN: usize = (CJK_END - CJK_START + 1) as usize;
 const NO_ENTRY: u32 = u32::MAX;
 const CJK_CHAR_TABLE_THRESHOLD: usize = 256;
 const CJK_WORD_ROOT_THRESHOLD: usize = 64;
+const FILTERED_SHORT_TOKEN_LIMIT: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Span {
@@ -168,6 +171,13 @@ impl CharDictionary {
     #[inline]
     pub fn contains_char(&self, ch: char) -> bool {
         self.get(ch).is_some()
+    }
+
+    pub fn byte_size(&self) -> usize {
+        self.cjk.len() * std::mem::size_of::<Span>()
+            + self.extra.capacity()
+                * (std::mem::size_of::<char>() + std::mem::size_of::<Span>() + 1)
+            + self.arena.capacity()
     }
 }
 
@@ -410,11 +420,71 @@ impl WordTrie {
         }
         best
     }
+
+    pub fn byte_size(&self) -> usize {
+        self.nodes.len() * std::mem::size_of::<TrieNode>()
+            + self.edges.len() * std::mem::size_of::<TrieEdge>()
+            + self.cjk_roots.len() * std::mem::size_of::<u32>()
+            + self.values.capacity()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum CharLookup<'a> {
+    Live(&'a CharDictionary),
+    Frozen(FrozenCharDict<'a>),
+}
+
+impl<'a> CharLookup<'a> {
+    #[inline]
+    pub fn get(&self, ch: char) -> Option<&'a str> {
+        match *self {
+            Self::Live(dict) => dict.get(ch),
+            Self::Frozen(dict) => dict.get(ch),
+        }
+    }
+
+    #[inline]
+    pub fn contains_char(&self, ch: char) -> bool {
+        match *self {
+            Self::Live(dict) => dict.contains_char(ch),
+            Self::Frozen(dict) => dict.contains_char(ch),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum WordLookup<'a> {
+    Live(&'a WordTrie),
+    FrozenTrie(FrozenWordTrie<'a>),
+    FrozenHash(FrozenWordHash<'a>),
+}
+
+impl<'a> WordLookup<'a> {
+    #[inline]
+    fn longest_match(&self, tokens: &[Token<'_>]) -> Option<(usize, &'a str)> {
+        match *self {
+            Self::Live(trie) => trie.longest_match(tokens),
+            Self::FrozenTrie(trie) => {
+                trie.longest_match_chars(tokens.len(), |idx| match tokens[idx] {
+                    Token::Char(ch) => Some(ch),
+                    Token::Ascii(_) | Token::Latin(_) => None,
+                })
+            }
+            Self::FrozenHash(hash) => {
+                hash.longest_match_chars(tokens.len(), |idx| match tokens[idx] {
+                    Token::Char(ch) => Some(ch),
+                    Token::Ascii(_) | Token::Latin(_) => None,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Token<'a> {
     Ascii(&'a str),
+    Latin(&'a str),
     Char(char),
 }
 
@@ -426,7 +496,7 @@ fn han(ch: char) -> bool {
 
 #[inline]
 fn get_char<'a>(
-    base: &'a CharDictionary,
+    base: CharLookup<'a>,
     overlay: Option<&'a CharDictionary>,
     ch: char,
 ) -> Option<&'a str> {
@@ -434,8 +504,16 @@ fn get_char<'a>(
 }
 
 #[inline]
-fn contains_char(base: &CharDictionary, overlay: Option<&CharDictionary>, ch: char) -> bool {
+fn contains_char(base: CharLookup<'_>, overlay: Option<&CharDictionary>, ch: char) -> bool {
     overlay.is_some_and(|ov| ov.contains_char(ch)) || base.contains_char(ch)
+}
+
+#[inline]
+fn is_conservative_structural_particle(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了' | '呢' | '吧' | '啊' | '呀' | '嘛' | '哦' | '噢' | '哇' | '呗' | '罢'
+    )
 }
 
 #[inline]
@@ -468,7 +546,7 @@ fn push_ascii_lower_token(out: &mut String, token: &str) {
 
 fn tokenize_into<'a>(
     value: &'a str,
-    base_chars: &CharDictionary,
+    base_chars: CharLookup<'_>,
     overlay_chars: Option<&CharDictionary>,
     out: &mut Vec<Token<'a>>,
 ) {
@@ -497,11 +575,72 @@ fn tokenize_into<'a>(
     }
 }
 
-pub(crate) fn romanize_tokens(
-    tokens: &[Token<'_>],
-    base_chars: &CharDictionary,
+fn tokenize_english_into<'a>(
+    value: &'a str,
+    base_chars: CharLookup<'_>,
     overlay_chars: Option<&CharDictionary>,
-    base_words: &WordTrie,
+    out: &mut Vec<Token<'a>>,
+) {
+    let mut chars = value.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if english::is_latin_or_alnum_char(ch) {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_idx, next_ch)) = chars.peek() {
+                if english::is_latin_or_alnum_char(next_ch) {
+                    end = next_idx + next_ch.len_utf8();
+                    chars.next();
+                } else if english::is_apostrophe(next_ch) {
+                    let after_idx = next_idx + next_ch.len_utf8();
+                    let after_char = value[after_idx..].chars().next();
+                    if after_char.is_some_and(english::is_latin_or_alnum_char) {
+                        end = after_idx;
+                        chars.next();
+                    } else {
+                        chars.next();
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            out.push(Token::Latin(&value[start..end]));
+            continue;
+        }
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch.is_ascii() {
+            if contains_char(base_chars, overlay_chars, ch) {
+                out.push(Token::Ascii(&value[start..start + 1]));
+            }
+        } else if han(ch) || contains_char(base_chars, overlay_chars, ch) {
+            out.push(Token::Char(ch));
+        }
+    }
+}
+
+#[inline]
+fn push_initial_char(out: &mut String, ch: char) {
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push(ch.to_ascii_lowercase());
+}
+
+#[inline]
+fn push_reading_initials(out: &mut String, reading: &str) {
+    for part in reading.split_whitespace() {
+        if let Some(first) = part.chars().next() {
+            push_initial_char(out, first);
+        }
+    }
+}
+
+pub(crate) fn romanize_tokens_with_lookup(
+    tokens: &[Token<'_>],
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
     overlay_words: Option<&WordTrie>,
 ) -> String {
     let mut out = String::with_capacity(tokens.len().saturating_mul(5));
@@ -510,6 +649,11 @@ pub(crate) fn romanize_tokens(
         match tokens[start] {
             Token::Ascii(token) => {
                 push_ascii_lower_token(&mut out, token);
+                start += 1;
+            }
+            Token::Latin(token) => {
+                let normalized = english::normalize_english_token(token, false);
+                push_nonempty_token(&mut out, &normalized);
                 start += 1;
             }
             Token::Char(ch) => {
@@ -535,6 +679,333 @@ pub(crate) fn romanize_tokens(
     out
 }
 
+pub(crate) fn romanize_with_lookup_scratch<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+    scratch: &mut Vec<Token<'a>>,
+) -> String {
+    scratch.clear();
+    for input in inputs {
+        tokenize_into(input, base_chars, overlay_chars, scratch);
+    }
+    romanize_tokens_with_lookup(
+        scratch,
+        base_chars,
+        overlay_chars,
+        base_words,
+        overlay_words,
+    )
+}
+
+pub fn romanize_with_lookup<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+) -> String {
+    let mut scratch = Vec::new();
+    romanize_with_lookup_scratch(
+        inputs,
+        base_chars,
+        overlay_chars,
+        base_words,
+        overlay_words,
+        &mut scratch,
+    )
+}
+
+pub(crate) fn romanize_english_with_lookup_scratch<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+    stem: bool,
+    scratch: &mut Vec<Token<'a>>,
+) -> String {
+    scratch.clear();
+    for input in inputs {
+        tokenize_english_into(input, base_chars, overlay_chars, scratch);
+    }
+    let mut out = String::with_capacity(scratch.len().saturating_mul(6));
+    let mut start = 0;
+    while start < scratch.len() {
+        match scratch[start] {
+            Token::Ascii(token) => {
+                push_ascii_lower_token(&mut out, token);
+                start += 1;
+            }
+            Token::Latin(token) => {
+                let normalized = english::normalize_english_token(token, stem);
+                push_nonempty_token(&mut out, &normalized);
+                start += 1;
+            }
+            Token::Char(ch) => {
+                let mut best = base_words.longest_match(&scratch[start..]);
+                if let Some(ov) = overlay_words
+                    && let Some(ov_match) = ov.longest_match(&scratch[start..])
+                    && best.is_none_or(|(base_len, _)| ov_match.0 >= base_len)
+                {
+                    best = Some(ov_match);
+                }
+                if let Some((length, reading)) = best {
+                    push_nonempty_token(&mut out, reading);
+                    start += length;
+                } else {
+                    if let Some(reading) = get_char(base_chars, overlay_chars, ch) {
+                        push_nonempty_token(&mut out, reading);
+                    }
+                    start += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn romanize_initials_with_lookup_scratch<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+    scratch: &mut Vec<Token<'a>>,
+) -> String {
+    scratch.clear();
+    for input in inputs {
+        tokenize_into(input, base_chars, overlay_chars, scratch);
+    }
+    let mut out = String::with_capacity(scratch.len().saturating_mul(2));
+    let mut start = 0;
+    while start < scratch.len() {
+        match scratch[start] {
+            Token::Ascii(token) => {
+                if let Some(first) = token.chars().next() {
+                    push_initial_char(&mut out, first);
+                }
+                start += 1;
+            }
+            Token::Latin(token) => {
+                let normalized = english::normalize_english_token(token, false);
+                if let Some(first) = normalized.chars().next() {
+                    push_initial_char(&mut out, first);
+                }
+                start += 1;
+            }
+            Token::Char(ch) => {
+                let mut best = base_words.longest_match(&scratch[start..]);
+                if let Some(ov) = overlay_words
+                    && let Some(ov_match) = ov.longest_match(&scratch[start..])
+                    && best.is_none_or(|(base_len, _)| ov_match.0 >= base_len)
+                {
+                    best = Some(ov_match);
+                }
+                if let Some((length, reading)) = best {
+                    push_reading_initials(&mut out, reading);
+                    start += length;
+                } else {
+                    if let Some(reading) = get_char(base_chars, overlay_chars, ch) {
+                        push_reading_initials(&mut out, reading);
+                    }
+                    start += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse an initials query (ASCII/fullwidth initials or Han text) into positional
+/// single-character tokens for `pdb.phrase_array` / `pdb.term`.
+pub fn initials_query_tokens_with_lookup(
+    value: &str,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut han_buf = String::new();
+
+    let flush_han = |han_buf: &mut String, tokens: &mut Vec<String>| {
+        if han_buf.is_empty() {
+            return;
+        }
+        let mut scratch = Vec::new();
+        let rendered = romanize_initials_with_lookup_scratch(
+            [han_buf.as_str()],
+            base_chars,
+            overlay_chars,
+            base_words,
+            overlay_words,
+            &mut scratch,
+        );
+        for part in rendered.split_whitespace() {
+            tokens.push(part.to_string());
+        }
+        han_buf.clear();
+    };
+
+    let mut folded = String::new();
+    for ch in value.chars() {
+        if han(ch) {
+            han_buf.push(ch);
+            continue;
+        }
+        flush_han(&mut han_buf, &mut tokens);
+        if ch.is_whitespace() || english::is_apostrophe(ch) {
+            continue;
+        }
+        folded.clear();
+        if english::fold_latin_char(ch, &mut folded) {
+            for fc in folded.chars() {
+                if fc.is_ascii_alphanumeric() {
+                    tokens.push(fc.to_string());
+                }
+            }
+        }
+    }
+    flush_han(&mut han_buf, &mut tokens);
+    tokens
+}
+
+/// Conservative entity/POS-protected filtered romanization (opt-in):
+/// - Protects short texts (`<= 4` tokens) completely.
+/// - Protects all matched multi-character phrases (`len >= 2`), entities, names,
+///   negation, scope/direction words, and token position 0.
+/// - Drops only standalone singleton structural/modal particles.
+pub(crate) fn romanize_filtered_with_lookup_scratch<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+    scratch: &mut Vec<Token<'a>>,
+) -> String {
+    scratch.clear();
+    for input in inputs {
+        tokenize_into(input, base_chars, overlay_chars, scratch);
+    }
+    if scratch.len() <= FILTERED_SHORT_TOKEN_LIMIT {
+        return romanize_tokens_with_lookup(
+            scratch,
+            base_chars,
+            overlay_chars,
+            base_words,
+            overlay_words,
+        );
+    }
+
+    let mut out = String::with_capacity(scratch.len().saturating_mul(5));
+    let mut start = 0;
+    while start < scratch.len() {
+        match scratch[start] {
+            Token::Ascii(token) => {
+                push_ascii_lower_token(&mut out, token);
+                start += 1;
+            }
+            Token::Latin(token) => {
+                let normalized = english::normalize_english_token(token, false);
+                push_nonempty_token(&mut out, &normalized);
+                start += 1;
+            }
+            Token::Char(ch) => {
+                let mut best = base_words.longest_match(&scratch[start..]);
+                if let Some(ov) = overlay_words
+                    && let Some(ov_match) = ov.longest_match(&scratch[start..])
+                    && best.is_none_or(|(base_len, _)| ov_match.0 >= base_len)
+                {
+                    best = Some(ov_match);
+                }
+                if let Some((length, reading)) = best {
+                    if length >= 2 || start == 0 || !is_conservative_structural_particle(ch) {
+                        push_nonempty_token(&mut out, reading);
+                    }
+                    start += length;
+                } else {
+                    if (start == 0 || !is_conservative_structural_particle(ch))
+                        && let Some(reading) = get_char(base_chars, overlay_chars, ch)
+                    {
+                        push_nonempty_token(&mut out, reading);
+                    }
+                    start += 1;
+                }
+            }
+        }
+    }
+
+    if out.is_empty() && !scratch.is_empty() {
+        return romanize_tokens_with_lookup(
+            scratch,
+            base_chars,
+            overlay_chars,
+            base_words,
+            overlay_words,
+        );
+    }
+    out
+}
+
+pub fn romanize_english_with_lookup<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+    stem: bool,
+) -> String {
+    let mut scratch = Vec::new();
+    romanize_english_with_lookup_scratch(
+        inputs,
+        base_chars,
+        overlay_chars,
+        base_words,
+        overlay_words,
+        stem,
+        &mut scratch,
+    )
+}
+
+pub fn romanize_initials_with_lookup<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+) -> String {
+    let mut scratch = Vec::new();
+    romanize_initials_with_lookup_scratch(
+        inputs,
+        base_chars,
+        overlay_chars,
+        base_words,
+        overlay_words,
+        &mut scratch,
+    )
+}
+
+pub fn romanize_filtered_with_lookup<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+) -> String {
+    let mut scratch = Vec::new();
+    romanize_filtered_with_lookup_scratch(
+        inputs,
+        base_chars,
+        overlay_chars,
+        base_words,
+        overlay_words,
+        &mut scratch,
+    )
+}
+
 pub(crate) fn romanize_with_scratch<'a>(
     inputs: impl IntoIterator<Item = &'a str>,
     base_chars: &CharDictionary,
@@ -543,16 +1014,13 @@ pub(crate) fn romanize_with_scratch<'a>(
     overlay_words: Option<&WordTrie>,
     scratch: &mut Vec<Token<'a>>,
 ) -> String {
-    scratch.clear();
-    for input in inputs {
-        tokenize_into(input, base_chars, overlay_chars, scratch);
-    }
-    romanize_tokens(
-        scratch,
-        base_chars,
+    romanize_with_lookup_scratch(
+        inputs,
+        CharLookup::Live(base_chars),
         overlay_chars,
-        base_words,
+        WordLookup::Live(base_words),
         overlay_words,
+        scratch,
     )
 }
 
@@ -577,6 +1045,14 @@ pub fn romanize<'a>(
 pub fn romanize_chars(
     value: &str,
     base_chars: &CharDictionary,
+    overlay_chars: Option<&CharDictionary>,
+) -> String {
+    romanize_chars_with_lookup(value, CharLookup::Live(base_chars), overlay_chars)
+}
+
+pub fn romanize_chars_with_lookup(
+    value: &str,
+    base_chars: CharLookup<'_>,
     overlay_chars: Option<&CharDictionary>,
 ) -> String {
     let mut out = String::with_capacity(value.len());
@@ -712,5 +1188,129 @@ mod tests {
 
         assert_eq!(romanize(["葛优"], &chars, None, &words, None), "second");
         assert_eq!(romanize_chars("中国ABC", &chars, None), "zhong guo abc");
+    }
+
+    #[test]
+    fn english_initials_and_filtered_modes_work_consistently() {
+        let chars = CharDictionary::from_pairs([
+            ("中", "|zhong|"),
+            ("国", "|guo|"),
+            ("银", "|yin|"),
+            ("行", "|xing|hang|"),
+            ("的", "|de|"),
+            ("信", "|xin|"),
+            ("用", "|yong|"),
+            ("卡", "|ka|"),
+            ("目", "|mu|"),
+            ("明", "|ming|"),
+            ("确", "|que|"),
+            ("不", "|bu|"),
+            ("方", "|fang|"),
+            ("案", "|an|"),
+            ("了", "|le|"),
+            ("解", "|jie|"),
+            ("我", "|wo|"),
+            ("们", "|men|"),
+        ]);
+        let words = WordTrie::from_pairs([
+            ("中国银行", "zhong guo yin hang"),
+            ("信用卡", "xin yong ka"),
+            ("目的", "mu di"),
+            ("明确", "ming que"),
+            ("方案", "fang an"),
+            ("了解", "liao jie"),
+        ]);
+        let mut scratch = Vec::new();
+
+        // English stemming + diacritics + possessives + Chinese phrases.
+        let english_stemmed = romanize_english_with_lookup_scratch(
+            ["PostgreSQL’s Café 中国银行 running databases 2026"],
+            CharLookup::Live(&chars),
+            None,
+            WordLookup::Live(&words),
+            None,
+            true,
+            &mut scratch,
+        );
+        assert_eq!(
+            english_stemmed,
+            "postgresql cafe zhong guo yin hang run databas 2026"
+        );
+        let english_unstemmed = romanize_english_with_lookup_scratch(
+            ["PostgreSQL’s Café 中国银行 running databases 2026"],
+            CharLookup::Live(&chars),
+            None,
+            WordLookup::Live(&words),
+            None,
+            false,
+            &mut scratch,
+        );
+        assert_eq!(
+            english_unstemmed,
+            "postgresql cafe zhong guo yin hang running databases 2026"
+        );
+
+        // Positional initials preserve polyphone word readings.
+        let initials = romanize_initials_with_lookup_scratch(
+            ["中国银行信用卡ABC"],
+            CharLookup::Live(&chars),
+            None,
+            WordLookup::Live(&words),
+            None,
+            &mut scratch,
+        );
+        assert_eq!(initials, "z g y h x y k a");
+        assert_eq!(
+            initials_query_tokens_with_lookup(
+                "ZGYH xyk",
+                CharLookup::Live(&chars),
+                None,
+                WordLookup::Live(&words),
+                None,
+            ),
+            vec!["z", "g", "y", "h", "x", "y", "k"]
+        );
+        assert_eq!(
+            initials_query_tokens_with_lookup(
+                "中国银行",
+                CharLookup::Live(&chars),
+                None,
+                WordLookup::Live(&words),
+                None,
+            ),
+            vec!["z", "g", "y", "h"]
+        );
+
+        // Conservative entity/POS-protected filtering:
+        // 1. Standalone '的' dropped in long text.
+        let filtered_long = romanize_filtered_with_lookup_scratch(
+            ["中国银行的信用卡方案"],
+            CharLookup::Live(&chars),
+            None,
+            WordLookup::Live(&words),
+            None,
+            &mut scratch,
+        );
+        assert_eq!(filtered_long, "zhong guo yin hang xin yong ka fang an");
+        // 2. Multi-char phrases containing '的'/'了' ('目的', '了解') are protected.
+        let filtered_phrases = romanize_filtered_with_lookup_scratch(
+            ["目的明确不了解的方案"],
+            CharLookup::Live(&chars),
+            None,
+            WordLookup::Live(&words),
+            None,
+            &mut scratch,
+        );
+        assert_eq!(filtered_phrases, "mu di ming que bu liao jie fang an");
+        // 3. Short inputs (<= 4 tokens) are never filtered.
+        let filtered_short = romanize_filtered_with_lookup_scratch(
+            ["我们的卡"],
+            CharLookup::Live(&chars),
+            None,
+            WordLookup::Live(&words),
+            None,
+            &mut scratch,
+        );
+        assert_eq!(filtered_short, "wo men de ka");
     }
 }

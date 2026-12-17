@@ -1,10 +1,13 @@
 # syntax=docker/dockerfile:1.7
-# Test image for pg_pinyin on PostgreSQL 18 with preinstalled pg_search.
-ARG BASE_IMAGE=paradedb/paradedb:0.27.0-pg18
+# Test image for pg_pinyin on PostgreSQL 15-19 with preinstalled pg_search 0.28.1.
+ARG TARGET_PG_MAJOR=19
+ARG PG_SEARCH_VERSION=0.28.1
+ARG BASE_IMAGE=paradedb/paradedb:${PG_SEARCH_VERSION}-pg${TARGET_PG_MAJOR}
 FROM ${BASE_IMAGE}
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG PG_SEARCH_VERSION=0.27.0
+ARG TARGET_PG_MAJOR=19
+ARG PG_SEARCH_VERSION=0.28.1
 ARG RUST_VERSION=1.99.1
 ARG BASELINE_CARGO_PGRX_VERSION=0.20.0
 ARG CARGO_PGRX_VERSION=0.20.1
@@ -16,17 +19,23 @@ ARG RUSTUP_DIST_SERVER=
 ARG RUSTUP_UPDATE_ROOT=
 ARG CARGO_REGISTRIES_CRATES_IO_INDEX=
 
-ENV PATH=/usr/lib/postgresql/18/bin:/root/.cargo/bin:$PATH \
-    PG_MAJOR=18 \
-    PGDATA=/var/lib/postgresql/18/docker \
+ENV PATH=/usr/lib/postgresql/${TARGET_PG_MAJOR}/bin:/root/.cargo/bin:$PATH \
+    PG_MAJOR=${TARGET_PG_MAJOR} \
+    PGDATA=/var/lib/postgresql/${TARGET_PG_MAJOR}/docker \
     CC=clang \
     AR=llvm-ar \
     BASELINE_CARGO_PGRX=/opt/pgrx-baseline/bin/cargo-pgrx \
     BASELINE_CARGO_PGRX_VERSION=${BASELINE_CARGO_PGRX_VERSION} \
     CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
 
-RUN set -eux; \
-  sed -i 's|http://apt.postgresql.org|https://apt.postgresql.org|g' /etc/apt/sources.list.d/pgdg.list; \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+  set -eux; \
+  rm -f /etc/apt/apt.conf.d/docker-clean; \
+  for list_file in /etc/apt/sources.list.d/pgdg*.list; do \
+    if [ -f "$list_file" ]; then \
+      sed -i 's|http://apt.postgresql.org|https://apt.postgresql.org|g' "$list_file"; \
+    fi; \
+  done; \
   if [ -n "$DEBIAN_MIRROR" ]; then \
     find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) -exec \
       sed -i \
@@ -48,10 +57,19 @@ RUN set -eux; \
         -e "s|https://apt.postgresql.org/pub/repos/apt|$PGDG_MIRROR|g" \
         {} +; \
   fi; \
-  mv /etc/apt/sources.list.d/pgdg.list /tmp/pgdg.list; \
+  mkdir -p /tmp/pgdg-lists; \
+  for list_file in /etc/apt/sources.list.d/pgdg*.list; do \
+    if [ -f "$list_file" ]; then \
+      mv "$list_file" /tmp/pgdg-lists/; \
+    fi; \
+  done; \
   apt-get update -o APT::Update::Error-Mode=any; \
   apt-get install -y --no-install-recommends ca-certificates; \
-  mv /tmp/pgdg.list /etc/apt/sources.list.d/pgdg.list; \
+  for list_file in /tmp/pgdg-lists/pgdg*.list; do \
+    if [ -f "$list_file" ]; then \
+      mv "$list_file" /etc/apt/sources.list.d/; \
+    fi; \
+  done; \
   apt-get update -o APT::Update::Error-Mode=any; \
   apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -70,9 +88,10 @@ RUN set -eux; \
     pgtap \
     libpq5 \
     libpq-dev \
-    postgresql-18-pgtap \
-    postgresql-server-dev-18; \
-  test "$(dpkg-query -W -f='${Version}' postgresql-18-pg-search)" = "$PG_SEARCH_VERSION"; \
+    "postgresql-${TARGET_PG_MAJOR}-pgtap" \
+    "postgresql-server-dev-${TARGET_PG_MAJOR}"; \
+  test "$(dpkg-query -W -f='${Version}' "postgresql-${TARGET_PG_MAJOR}-pg-search")" = "$PG_SEARCH_VERSION"; \
+  case "$(/usr/lib/postgresql/${TARGET_PG_MAJOR}/bin/pg_config --version)" in "PostgreSQL ${TARGET_PG_MAJOR}."*) ;; *) exit 1 ;; esac; \
   update-ca-certificates; \
   rm -rf /var/lib/apt/lists/* /tmp/*
 

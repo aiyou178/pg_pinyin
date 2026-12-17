@@ -39,6 +39,17 @@
       "format": "phrase"
     },
     {
+      "id": "polyphone-domain-curated",
+      "path": "scripts/data/domain_polyphones.txt",
+      "sha256": "42449bb44aeaff40a93cf4a2210c127e020845164d692db1f00084ab2f808941",
+      "repository": "https://github.com/aiyou178/pg_pinyin",
+      "revision": "0.0.11-curated-v1",
+      "license": "MIT",
+      "attribution": "pg_pinyin curated polyphone place, person, and technical domain phrases",
+      "priority": 250,
+      "format": "phrase"
+    },
+    {
       "id": "phrase-pinyin",
       "path": "third_party/phrase-pinyin-data/pinyin.txt",
       "sha256": "dcc769607c220b312fea3e71cb63421298b4b891b1f7356a95ab58f2c96fff81",

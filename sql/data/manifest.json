@@ -1,18 +1,18 @@
 {
   "counts": {
-    "accepted_phrase_rows": 340285,
-    "character_reading_mismatch_sequences": 145,
+    "accepted_phrase_rows": 340336,
+    "character_reading_mismatch_sequences": 148,
     "characters": 44435,
-    "conflicting_words": 397,
+    "conflicting_words": 399,
     "coverage": {
       "baseline_initial_common_words": 93611,
       "baseline_words": 157702,
-      "candidate_words": 196188,
+      "candidate_words": 196237,
       "initial_p0_words": 132097,
       "initial_p0_words_missing_from_candidate": 0,
       "missing_from_candidate_words": 0,
       "missing_from_initial_p0_words": 64091,
-      "new_words": 38486,
+      "new_words": 38535,
       "restoration_primary_sources": {
         "cc-cedict-historical-2013": 1617,
         "cc-cedict-historical-2019": 3518,
@@ -27,14 +27,14 @@
         "simplified+traditional": 229,
         "traditional": 63038
       },
-      "retained_changed_words": 2998,
+      "retained_changed_words": 3000,
       "unresolved_words": 0
     },
-    "distinct_phrase_readings": 196585,
+    "distinct_phrase_readings": 196636,
     "rejected_rows": 0,
     "rejections_by_reason": {},
     "token_rows": 447,
-    "words": 196188
+    "words": 196237
   },
   "coverage_baseline": {
     "ancestor_path": "src/dragonmapper/data/hanzi_pinyin_words.tsv",
@@ -65,24 +65,24 @@
       "sha256": "c7d1baa4878f0165e752a66c13afd2ac8a4bf72aab229fbde7ee9e12ab4afea8"
     },
     "pinyin_words.csv": {
-      "bytes": 4255057,
-      "sha256": "b8fc4f84b0480c7ee46ce9a8367db49a13b849568d949822ef4fd6777d3810d7"
+      "bytes": 4256141,
+      "sha256": "dde25489bcfe9d975402b6fb0d8b6a507d22e098e02e373552373fa3de080c9e"
     },
     "reports/char_reading_mismatches.json": {
-      "bytes": 129989,
-      "sha256": "707ac804ae9b26bb1f4a70ab062432ee74aadfdb59dd6057d2358bfa143cee9a"
+      "bytes": 131633,
+      "sha256": "151a51d2f09a7e434b4438b67f0f9aeb244fd77c7b3ac680f3f116583cdc89fc"
     },
     "reports/conflicts.json": {
-      "bytes": 466162,
-      "sha256": "9423a5a97da03808597e9f391d56e45001b802a73057683eeeb91796f036a6d6"
+      "bytes": 467777,
+      "sha256": "0265fd6941dc6c15abbaf5378f71430e948cb84af5c31066decbbfdb31ace653"
     },
     "reports/coverage_audit.json": {
-      "bytes": 46480998,
-      "sha256": "3e98ae382446aca0a26803c3eb1799cbb26d9fb904e71d4ce808106dca050cca"
+      "bytes": 46481451,
+      "sha256": "bb4a069ebd8637f3e858079bd49cdd56158cb1a27c3764f81150bd682c613c06"
     },
     "reports/coverage_audit.md": {
       "bytes": 2381,
-      "sha256": "3bfab6923d7af8af7e65cc421a045c1f900b0391ebb7cd1b2210df17ec82cc32"
+      "sha256": "fb066453873bc9c082fc85d48d9829a8cab74dbda1aa6d865733ad389b8f336d"
     },
     "reports/rejected.json": {
       "bytes": 3,
@@ -193,7 +193,18 @@
       "repository": "https://github.com/mozillazg/pinyin-data",
       "revision": "923b108dc5d45dee061324c011b478fb649f8b73",
       "sha256": "621f8ca9eff8519f47e2b17b564fd318161e13bca07eea8c8e04993cd5d3b52e"
+    },
+    {
+      "attribution": "pg_pinyin curated polyphone place, person, and technical domain phrases",
+      "format": "phrase",
+      "id": "polyphone-domain-curated",
+      "license": "MIT",
+      "path": "scripts/data/domain_polyphones.txt",
+      "priority": 250,
+      "repository": "https://github.com/aiyou178/pg_pinyin",
+      "revision": "0.0.11-curated-v1",
+      "sha256": "42449bb44aeaff40a93cf4a2210c127e020845164d692db1f00084ab2f808941"
     }
   ],
-  "sources_lock_sha256": "32832065d58484a7f223a3d3a879f99ce4bd3761e90902b16587113494693837"
+  "sources_lock_sha256": "7a0f0ad60fa8c3f348336482e22299ffa773ea551d9ca9fc9f136b3ed287de09"
 }

@@ -864,6 +864,92 @@
       {
         "provenance": [
           {
+            "line": 51545,
+            "priority": 100,
+            "raw_syllables": [
+              "lè",
+              "líng"
+            ],
+            "source_id": "cc-cedict",
+            "source_key": "乐陵"
+          }
+        ],
+        "syllables": [
+          "le",
+          "ling"
+        ]
+      }
+    ],
+    "selected": {
+      "provenance": [
+        {
+          "line": 15,
+          "priority": 250,
+          "raw_syllables": [
+            "là",
+            "líng"
+          ],
+          "source_id": "polyphone-domain-curated",
+          "source_key": "乐陵"
+        }
+      ],
+      "syllables": [
+        "la",
+        "ling"
+      ]
+    },
+    "word": "乐陵"
+  },
+  {
+    "alternatives": [
+      {
+        "provenance": [
+          {
+            "line": 51546,
+            "priority": 100,
+            "raw_syllables": [
+              "lè",
+              "líng",
+              "shì"
+            ],
+            "source_id": "cc-cedict",
+            "source_key": "乐陵市"
+          }
+        ],
+        "syllables": [
+          "le",
+          "ling",
+          "shi"
+        ]
+      }
+    ],
+    "selected": {
+      "provenance": [
+        {
+          "line": 16,
+          "priority": 250,
+          "raw_syllables": [
+            "là",
+            "líng",
+            "shì"
+          ],
+          "source_id": "polyphone-domain-curated",
+          "source_key": "乐陵市"
+        }
+      ],
+      "syllables": [
+        "la",
+        "ling",
+        "shi"
+      ]
+    },
+    "word": "乐陵市"
+  },
+  {
+    "alternatives": [
+      {
+        "provenance": [
+          {
             "line": 94011,
             "priority": 100,
             "raw_syllables": [

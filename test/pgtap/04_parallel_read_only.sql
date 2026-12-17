@@ -47,7 +47,15 @@ BEGIN
       ('char suffix', 'pinyin_char_romanize(name || ''ABC'', ''_pinyin_parallel_read_only_test'')', 'zhengx shuang abc'),
       ('word suffix', 'pinyin_word_romanize(name || ''ABC'', ''_pinyin_parallel_read_only_test'')', 'zhengx shuangx abc'),
       ('word tokens suffix', 'pinyin_word_romanize(ARRAY[name, ''ABC''], ''_pinyin_parallel_read_only_test'')', 'zhengx shuangx abc'),
-      ('missing suffix', 'pinyin_word_romanize(name || ''ABC'', ''_missing_parallel_suffix'')', 'zheng shuang abc')
+      ('missing suffix', 'pinyin_word_romanize(name || ''ABC'', ''_missing_parallel_suffix'')', 'zheng shuang abc'),
+      ('english stem', 'pinyin_english_stem(left(name, 0) || ''Running'')', 'run'),
+      ('english normalize', 'pinyin_english_normalize(left(name, 0) || ''PostgreSQL''''s Café running'', true)', 'postgresql cafe run'),
+      ('word english', 'pinyin_word_romanize_english(name || '' running'', true)', 'zheng shuang run'),
+      ('word english suffix', 'pinyin_word_romanize_english(name || '' running'', ''_pinyin_parallel_read_only_test'', true)', 'zhengx shuangx run'),
+      ('initials', 'pinyin_initials(name || ''ABC'')', 'z s a'),
+      ('initials suffix', 'pinyin_initials(name || ''ABC'', ''_pinyin_parallel_read_only_test'')', 'z s a'),
+      ('filtered short', 'pinyin_word_romanize_filtered(name || ''的'')', 'zheng shuang de'),
+      ('filtered long', 'pinyin_word_romanize_filtered(left(name, 0) || ''中国银行的信用卡业务'')', 'zhong guo yin hang xin yong ka ye wu')
     ) AS cases(label, expression, expected)
   LOOP
     query := format(
@@ -93,8 +101,8 @@ SET LOCAL parallel_tuple_cost = 0;
 SELECT pinyin_parallel_read_only_test.run_probe() AS results \gset
 COMMIT;
 
-SELECT plan(29);
-SELECT is(jsonb_array_length(:'results'::jsonb), 7, 'all parallel cases ran');
+SELECT plan(61);
+SELECT is(jsonb_array_length(:'results'::jsonb), 15, 'all parallel cases ran');
 SELECT ok(
   (entry->>'no_xid_before')::boolean,
   format('%s starts without an assigned XID', entry->>'case')

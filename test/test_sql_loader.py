@@ -179,12 +179,19 @@ class SqlLoaderTests(unittest.TestCase):
             self.assertIsNone(connection.execute(
                 "SELECT to_regprocedure('public.pinyin_phrase(text,integer)')"
             ).fetchone()[0])
+            slop_schema = (
+                "pdb"
+                if connection.execute(
+                    "SELECT to_regprocedure('pdb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL"
+                ).fetchone()[0]
+                else "paradedb"
+            )
             self.assertEqual(connection.execute(
                 "SELECT public.sql_pinyin_phrase('an')::text = pdb.term('an')::text, "
                 "public.sql_pinyin_phrase('xi''an')::text = pdb.phrase_array(ARRAY['xi','an'])::text, "
                 "public.sql_pinyin_phrase('xi’an',0)::text = public.sql_pinyin_phrase('xi‘an',NULL)::text, "
-                "public.sql_pinyin_phrase('xi an',2)::text = "
-                "paradedb.slop_to_query(paradedb.query_to_slop(pdb.phrase_array(ARRAY['xi','an']),2,true))::text, "
+                f"public.sql_pinyin_phrase('xi an',2)::text = "
+                f"{slop_schema}.slop_to_query({slop_schema}.query_to_slop(pdb.phrase_array(ARRAY['xi','an']),2,true))::text, "
                 "public.sql_pinyin_phrase('LǛ LIÁNG')::text = pdb.phrase_array(ARRAY['lv','liang'])::text, "
                 "public.sql_pinyin_phrase('invalid!')::text = pdb.empty()::text, "
                 "public.sql_pinyin_phrase(NULL) IS NULL, public.sql_pinyin_phrase(NULL,-1) IS NULL"

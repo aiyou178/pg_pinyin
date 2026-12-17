@@ -31,8 +31,11 @@ fi
 # sources can retain an older pgrx dependency and use /opt/pgrx-<version>.
 if [ -n "${BASELINE_CARGO_PGRX:-}" ]; then
   VERSIONED_CARGO_PGRX="/opt/pgrx-${BASE_PGRX_VERSION}/bin/cargo-pgrx"
+  CURRENT_CARGO_PGRX_VERSION="$(cargo pgrx --version 2>/dev/null | awk '{print $2}' || true)"
   if [ -x "$VERSIONED_CARGO_PGRX" ]; then
     BASELINE_CARGO_PGRX="$VERSIONED_CARGO_PGRX"
+  elif [ "$BASE_PGRX_VERSION" = "$CURRENT_CARGO_PGRX_VERSION" ]; then
+    BASELINE_CARGO_PGRX="$(command -v cargo-pgrx)"
   elif [ "$BASE_PGRX_VERSION" != "${BASELINE_CARGO_PGRX_VERSION:-}" ]; then
     printf 'missing cargo-pgrx %s for archived source (baseline CLI is %s)\n' \
       "$BASE_PGRX_VERSION" "${BASELINE_CARGO_PGRX_VERSION:-unknown}" >&2

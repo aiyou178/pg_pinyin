@@ -21,11 +21,17 @@ CREATE TABLE IF NOT EXISTS pinyin.pinyin_words (
 
 CREATE TABLE IF NOT EXISTS pinyin.pinyin_dictionary_meta (
   singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-  version bigint NOT NULL DEFAULT 1
+  version bigint NOT NULL DEFAULT 1,
+  embedded_digest text,
+  dirty boolean NOT NULL DEFAULT true
 );
 
-INSERT INTO pinyin.pinyin_dictionary_meta (singleton, version)
-VALUES (true, 1)
+ALTER TABLE pinyin.pinyin_dictionary_meta
+  ADD COLUMN IF NOT EXISTS embedded_digest text,
+  ADD COLUMN IF NOT EXISTS dirty boolean NOT NULL DEFAULT true;
+
+INSERT INTO pinyin.pinyin_dictionary_meta (singleton, version, embedded_digest, dirty)
+VALUES (true, 1, NULL, true)
 ON CONFLICT (singleton) DO NOTHING;
 
 CREATE OR REPLACE FUNCTION pinyin.pinyin_dictionary_bump_version()
@@ -34,7 +40,8 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
   UPDATE pinyin.pinyin_dictionary_meta
-  SET version = version + 1
+  SET version = version + 1,
+      dirty = true
   WHERE singleton;
   RETURN NULL;
 END;
@@ -58,9 +65,15 @@ AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON pinyin.pinyin_token
 FOR EACH STATEMENT
 EXECUTE FUNCTION pinyin.pinyin_dictionary_bump_version();
 
-INSERT INTO pinyin.pinyin_mapping (character, pinyin)
-VALUES (' ', ' ')
-ON CONFLICT (character) DO NOTHING;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pinyin.pinyin_mapping WHERE character = ' ') THEN
+    INSERT INTO pinyin.pinyin_mapping (character, pinyin)
+    VALUES (' ', ' ')
+    ON CONFLICT (character) DO NOTHING;
+  END IF;
+END;
+$$;
 
 CREATE OR REPLACE FUNCTION public.pinyin__split_tokens(input text)
 RETURNS TABLE (token text, ord bigint)

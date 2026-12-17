@@ -73,7 +73,12 @@ BEGIN
                 RETURN pdb.phrase_array(tokens);
               END IF;
               IF slope > 0 AND to_regtype('pdb.slop') IS NOT NULL THEN
-                IF to_regprocedure('paradedb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
+                IF to_regprocedure('pdb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
+                   AND to_regprocedure('pdb.slop_to_query(pdb.slop)') IS NOT NULL THEN
+                  RETURN pdb.slop_to_query(
+                    pdb.query_to_slop(pdb.phrase_array(tokens), slope, true)
+                  );
+                ELSIF to_regprocedure('paradedb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
                    AND to_regprocedure('paradedb.slop_to_query(pdb.slop)') IS NOT NULL THEN
                   RETURN paradedb.slop_to_query(
                     paradedb.query_to_slop(pdb.phrase_array(tokens), slope, true)
@@ -145,20 +150,24 @@ PARALLEL SAFE;
 -- Native full-syllable queries are opt-in because their scores differ from regex.
 DO $pinyin_native_phrase$
 DECLARE
-  native_phrase_available boolean := false;
+  slop_schema text := NULL;
 BEGIN
   IF to_regtype('pdb.query') IS NOT NULL THEN
-    IF to_regtype('pdb.slop') IS NOT NULL THEN
-      native_phrase_available :=
-        to_regprocedure('pdb.empty()') IS NOT NULL
-        AND to_regprocedure('pdb.term(text)') IS NOT NULL
-        AND to_regprocedure('pdb.phrase_array(text[])') IS NOT NULL
-        AND to_regprocedure('paradedb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
-        AND to_regprocedure('paradedb.slop_to_query(pdb.slop)') IS NOT NULL;
+    IF to_regtype('pdb.slop') IS NOT NULL
+       AND to_regprocedure('pdb.empty()') IS NOT NULL
+       AND to_regprocedure('pdb.term(text)') IS NOT NULL
+       AND to_regprocedure('pdb.phrase_array(text[])') IS NOT NULL THEN
+      IF to_regprocedure('pdb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
+         AND to_regprocedure('pdb.slop_to_query(pdb.slop)') IS NOT NULL THEN
+        slop_schema := 'pdb';
+      ELSIF to_regprocedure('paradedb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
+         AND to_regprocedure('paradedb.slop_to_query(pdb.slop)') IS NOT NULL THEN
+        slop_schema := 'paradedb';
+      END IF;
     END IF;
 
-    IF native_phrase_available THEN
-      EXECUTE $create_function$
+    IF slop_schema IS NOT NULL THEN
+      EXECUTE format($create_function$
         CREATE OR REPLACE FUNCTION public.pinyin_phrase(
           value text,
           slope integer DEFAULT NULL
@@ -189,12 +198,12 @@ BEGIN
           IF slope IS NULL OR slope = 0 THEN
             RETURN pdb.phrase_array(patterns);
           END IF;
-          RETURN paradedb.slop_to_query(
-            paradedb.query_to_slop(pdb.phrase_array(patterns), slope, true)
+          RETURN %1$I.slop_to_query(
+            %1$I.query_to_slop(pdb.phrase_array(patterns), slope, true)
           );
         END;
         $function$;
-      $create_function$;
+      $create_function$, slop_schema);
     ELSE
       EXECUTE $create_function$
         CREATE OR REPLACE FUNCTION public.pinyin_phrase(
