@@ -1,15 +1,23 @@
 use std::collections::HashMap;
+use std::io;
 
 pub const CJK_START: u32 = 0x4E00;
 pub const CJK_END: u32 = 0x9FFF;
 pub const CJK_LEN: usize = (CJK_END - CJK_START + 1) as usize;
-pub const MAGIC_BUNDLE: &[u8; 8] = b"PGPYFRZ1";
+pub const MAGIC_BUNDLE: &[u8; 8] = b"PGPYBD02";
 pub const MAGIC_WORD_HASH: &[u8; 8] = b"PGPYWHS1";
 
 const EMPTY_CHAR_ID: u16 = u16::MAX;
-const EMPTY_CP: u32 = u32::MAX;
-const EMPTY_NODE: u32 = u32::MAX;
-const EMPTY_VAL_LEN: u16 = u16::MAX;
+const EMPTY_ROOT_NODE: u16 = u16::MAX;
+const EMPTY_VAL_LEN: u8 = u8::MAX;
+const EMPTY_VAL_PACKED: u32 = (EMPTY_VAL_LEN as u32) << 24;
+const NODE_TAIL_FLAG: u32 = 0x8000_0000;
+const MAX_VAL_OFF: u32 = 0x00FF_FFFF;
+const MAX_CHILD_START: u32 = 0x000F_FFFF;
+const MAX_CHILD_LEN: usize = 0x07FF;
+const MAX_TAIL_OFF: u32 = 0x007F_FFFF;
+const MAX_TAIL_LEN: usize = u8::MAX as usize;
+const BUNDLE_HEADER_LEN: usize = 84;
 const HASH_EMPTY_KEY_LEN: u8 = 0;
 
 #[inline]
@@ -42,13 +50,38 @@ fn push_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-#[inline]
-fn hash_u32(value: u32) -> u32 {
-    let mut x = value.wrapping_mul(0x9E37_79B9);
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x85EB_CA6B);
-    x ^= x >> 13;
-    x
+#[inline(always)]
+fn pack_node_val(val_off: u32, val_len: u8) -> u32 {
+    (u32::from(val_len) << 24) | val_off
+}
+
+fn write_csv_field<W: io::Write>(writer: &mut W, field: &str) -> io::Result<()> {
+    if !field.is_empty()
+        && !field.starts_with(' ')
+        && !field.ends_with(' ')
+        && !field
+            .bytes()
+            .any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'))
+    {
+        return writer.write_all(field.as_bytes());
+    }
+    writer.write_all(b"\"")?;
+    let mut first = true;
+    for part in field.split('"') {
+        if !first {
+            writer.write_all(b"\"\"")?;
+        }
+        first = false;
+        writer.write_all(part.as_bytes())?;
+    }
+    writer.write_all(b"\"")
+}
+
+fn write_csv_pair<W: io::Write>(writer: &mut W, key: &str, val: &str) -> io::Result<()> {
+    write_csv_field(writer, key)?;
+    writer.write_all(b",")?;
+    write_csv_field(writer, val)?;
+    writer.write_all(b"\n")
 }
 
 #[inline]
@@ -199,22 +232,33 @@ pub fn normalize_first_reading(raw: &str) -> String {
 #[derive(Clone, Copy)]
 pub struct FrozenCharDict<'a> {
     cjk: &'a [[u8; 2]],
-    extra: &'a [[u8; 8]],
-    extra_mask: usize,
+    extra: &'a [[u8; 6]],
     readings_idx: &'a [[u8; 8]],
     arena: &'a str,
+    ascii_mask: u128,
+    bmp_page_mask: u64,
 }
 
 impl<'a> FrozenCharDict<'a> {
-    #[inline]
-    fn reading_by_id(&self, id: u16) -> Option<&'a str> {
+    #[inline(always)]
+    fn first_reading_by_id(&self, id: u16) -> Option<&'a str> {
         if id == EMPTY_CHAR_ID {
             return None;
         }
         let entry = self.readings_idx[id as usize];
-        let off = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]) as usize;
-        let len = decode_u16_le([entry[4], entry[5]]) as usize;
-        Some(&self.arena[off..off + len])
+        let raw_off = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]) as usize;
+        let first_delta = entry[5] as usize;
+        let first_len = entry[6] as usize;
+        let start = raw_off + first_delta;
+        Some(&self.arena[start..start + first_len])
+    }
+
+    #[inline(always)]
+    fn raw_reading_by_id(&self, id: u16) -> &'a str {
+        let entry = self.readings_idx[id as usize];
+        let raw_off = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]) as usize;
+        let raw_len = entry[4] as usize;
+        &self.arena[raw_off..raw_off + raw_len]
     }
 
     #[inline]
@@ -222,23 +266,23 @@ impl<'a> FrozenCharDict<'a> {
         let code = ch as u32;
         if (CJK_START..=CJK_END).contains(&code) {
             let slot = (code - CJK_START) as usize;
-            return self.reading_by_id(decode_u16_le(self.cjk[slot]));
+            return self.first_reading_by_id(decode_u16_le(self.cjk[slot]));
         }
-        if self.extra.is_empty() {
+        if code < 128 && (self.ascii_mask & (1u128 << code)) == 0 {
             return None;
         }
-        let mut slot = (hash_u32(code) as usize) & self.extra_mask;
-        loop {
-            let entry = self.extra[slot];
-            let key = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]);
-            if key == code {
-                return self.reading_by_id(decode_u16_le([entry[4], entry[5]]));
-            }
-            if key == EMPTY_CP {
-                return None;
-            }
-            slot = (slot + 1) & self.extra_mask;
+        if code < 0x1_0000 && (self.bmp_page_mask & (1u64 << (code >> 10))) == 0 {
+            return None;
         }
+        self.extra
+            .binary_search_by_key(&code, |entry| {
+                decode_u32_le([entry[0], entry[1], entry[2], entry[3]])
+            })
+            .ok()
+            .and_then(|idx| {
+                let entry = self.extra[idx];
+                self.first_reading_by_id(decode_u16_le([entry[4], entry[5]]))
+            })
     }
 
     #[inline]
@@ -248,48 +292,99 @@ impl<'a> FrozenCharDict<'a> {
             let slot = (code - CJK_START) as usize;
             return decode_u16_le(self.cjk[slot]) != EMPTY_CHAR_ID;
         }
-        if self.extra.is_empty() {
+        if code < 128 {
+            return (self.ascii_mask & (1u128 << code)) != 0;
+        }
+        if code < 0x1_0000 && (self.bmp_page_mask & (1u64 << (code >> 10))) == 0 {
             return false;
         }
-        let mut slot = (hash_u32(code) as usize) & self.extra_mask;
-        loop {
-            let entry = self.extra[slot];
-            let key = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]);
-            if key == code {
-                return decode_u16_le([entry[4], entry[5]]) != EMPTY_CHAR_ID;
+        self.extra
+            .binary_search_by_key(&code, |entry| {
+                decode_u32_le([entry[0], entry[1], entry[2], entry[3]])
+            })
+            .is_ok()
+    }
+
+    pub fn for_each_raw_entry<F>(&self, mut f: F)
+    where
+        F: FnMut(char, &'a str),
+    {
+        for (idx, &slot) in self.cjk.iter().enumerate() {
+            let id = decode_u16_le(slot);
+            if id != EMPTY_CHAR_ID {
+                let ch = char::from_u32(CJK_START + idx as u32).expect("CJK scalar");
+                f(ch, self.raw_reading_by_id(id));
             }
-            if key == EMPTY_CP {
-                return false;
+        }
+        for entry in self.extra {
+            let code = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]);
+            let id = decode_u16_le([entry[4], entry[5]]);
+            if id != EMPTY_CHAR_ID {
+                let ch = char::from_u32(code).expect("frozen extra char scalar");
+                f(ch, self.raw_reading_by_id(id));
             }
-            slot = (slot + 1) & self.extra_mask;
+        }
+    }
+
+    pub fn write_mapping_csv<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
+        let mut err: Option<io::Error> = None;
+        let mut ch_buf = [0u8; 4];
+        self.for_each_raw_entry(|ch, raw| {
+            if err.is_some() {
+                return;
+            }
+            let key = ch.encode_utf8(&mut ch_buf);
+            if let Err(write_err) = write_csv_pair(writer, key, raw) {
+                err = Some(write_err);
+            }
+        });
+        match err {
+            Some(write_err) => Err(write_err),
+            None => Ok(()),
         }
     }
 
     pub fn byte_size(&self) -> usize {
-        self.cjk.len() * 2 + self.extra.len() * 8 + self.readings_idx.len() * 8 + self.arena.len()
+        self.cjk.len() * 2 + self.extra.len() * 6 + self.readings_idx.len() * 8 + self.arena.len()
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct FrozenWordTrie<'a> {
-    cjk_roots: &'a [[u8; 4]],
-    nodes: &'a [[u8; 12]],
-    edges: &'a [[u8; 8]],
+    cjk_roots: &'a [[u8; 2]],
+    root_edge_len: usize,
+    nodes: &'a [[u8; 8]],
+    edges: &'a [[u8; 4]],
+    tail_arena: &'a str,
     arena: &'a str,
 }
 
 impl<'a> FrozenWordTrie<'a> {
     #[inline(always)]
+    fn node_val(&self, val_packed: u32) -> Option<&'a str> {
+        let val_len = (val_packed >> 24) as u8;
+        if val_len == EMPTY_VAL_LEN {
+            return None;
+        }
+        let val_off = (val_packed & MAX_VAL_OFF) as usize;
+        Some(&self.arena[val_off..val_off + val_len as usize])
+    }
+
+    #[inline(always)]
+    fn node_tail(&self, meta: u32) -> &'a str {
+        let tail_off = (meta & MAX_TAIL_OFF) as usize;
+        let tail_len = ((meta >> 23) & 0xFF) as usize;
+        &self.tail_arena[tail_off..tail_off + tail_len]
+    }
+
+    #[inline(always)]
     fn find_root_child(&self, ch: char) -> Option<u32> {
         let code = ch as u32;
         if (CJK_START..=CJK_END).contains(&code) {
-            let child = decode_u32_le(self.cjk_roots[(code - CJK_START) as usize]);
-            return (child != EMPTY_NODE).then_some(child);
+            let child = decode_u16_le(self.cjk_roots[(code - CJK_START) as usize]);
+            return (child != EMPTY_ROOT_NODE).then_some(u32::from(child));
         }
-        let root = self.nodes[0];
-        let child_start = decode_u32_le([root[4], root[5], root[6], root[7]]) as usize;
-        let child_len = decode_u16_le([root[10], root[11]]) as usize;
-        self.search_edges(child_start, child_len, code)
+        self.search_edges(0, self.root_edge_len, code)
     }
 
     #[inline(always)]
@@ -299,24 +394,59 @@ impl<'a> FrozenWordTrie<'a> {
         }
         let slice = &self.edges[child_start..child_start + child_len];
         if slice.len() <= 8 {
-            for edge in slice {
-                let edge_ch = decode_u32_le([edge[0], edge[1], edge[2], edge[3]]);
+            for (idx, edge) in slice.iter().enumerate() {
+                let edge_ch = decode_u32_le(*edge);
                 if edge_ch >= code {
-                    return (edge_ch == code)
-                        .then(|| decode_u32_le([edge[4], edge[5], edge[6], edge[7]]));
+                    return (edge_ch == code).then_some((child_start + idx + 1) as u32);
                 }
             }
             return None;
         }
         slice
-            .binary_search_by_key(&code, |edge| {
-                decode_u32_le([edge[0], edge[1], edge[2], edge[3]])
-            })
+            .binary_search_by_key(&code, |edge| decode_u32_le(*edge))
             .ok()
-            .map(|idx| {
-                let edge = slice[idx];
-                decode_u32_le([edge[4], edge[5], edge[6], edge[7]])
-            })
+            .map(|idx| (child_start + idx + 1) as u32)
+    }
+
+    #[inline(always)]
+    fn match_tail_slice<T, F>(&self, tail: &str, rest: &[T], extract: &mut F) -> Option<usize>
+    where
+        F: FnMut(&T) -> Option<char>,
+    {
+        let mut iter = rest.iter();
+        let mut count = 0usize;
+        for expected in tail.chars() {
+            let item = iter.next()?;
+            if extract(item)? != expected {
+                return None;
+            }
+            count += 1;
+        }
+        Some(count)
+    }
+
+    #[inline(always)]
+    fn match_tail_chars<F>(
+        &self,
+        tail: &str,
+        start_offset: usize,
+        max_len: usize,
+        char_at: &mut F,
+    ) -> Option<usize>
+    where
+        F: FnMut(usize) -> Option<char>,
+    {
+        let mut offset = start_offset;
+        for expected in tail.chars() {
+            if offset >= max_len {
+                return None;
+            }
+            if char_at(offset)? != expected {
+                return None;
+            }
+            offset += 1;
+        }
+        Some(offset - start_offset)
     }
 
     #[inline]
@@ -329,16 +459,23 @@ impl<'a> FrozenWordTrie<'a> {
             return None;
         }
         let first_ch = extract(first_item)?;
-        let mut node_idx = self.find_root_child(first_ch)?;
-        let mut node = self.nodes[node_idx as usize];
-        let mut best: Option<(usize, &'a str)> = None;
+        let root_child = self.find_root_child(first_ch)?;
+        let mut node = self.nodes[root_child as usize];
+        let mut val_packed = decode_u32_le([node[0], node[1], node[2], node[3]]);
+        let mut meta = decode_u32_le([node[4], node[5], node[6], node[7]]);
 
-        let val_len = decode_u16_le([node[8], node[9]]);
-        if val_len != EMPTY_VAL_LEN {
-            let val_off = decode_u32_le([node[0], node[1], node[2], node[3]]) as usize;
-            best = Some((1, &self.arena[val_off..val_off + val_len as usize]));
+        if (meta & NODE_TAIL_FLAG) != 0 {
+            let tail = self.node_tail(meta);
+            if let Some(tail_chars) = self.match_tail_slice(tail, &items[1..], &mut extract)
+                && let Some(val) = self.node_val(val_packed)
+            {
+                return Some((1 + tail_chars, val));
+            }
+            return None;
         }
-        let mut child_len = decode_u16_le([node[10], node[11]]) as usize;
+
+        let mut best: Option<(usize, &'a str)> = self.node_val(val_packed).map(|val| (1, val));
+        let mut child_len = ((meta >> 20) & MAX_CHILD_LEN as u32) as usize;
         if child_len == 0 {
             return best;
         }
@@ -347,18 +484,29 @@ impl<'a> FrozenWordTrie<'a> {
             let Some(ch) = extract(item) else {
                 break;
             };
-            let child_start = decode_u32_le([node[4], node[5], node[6], node[7]]) as usize;
+            let child_start = (meta & MAX_CHILD_START) as usize;
             let Some(next_idx) = self.search_edges(child_start, child_len, ch as u32) else {
                 break;
             };
-            node_idx = next_idx;
-            node = self.nodes[node_idx as usize];
-            let val_len = decode_u16_le([node[8], node[9]]);
-            if val_len != EMPTY_VAL_LEN {
-                let val_off = decode_u32_le([node[0], node[1], node[2], node[3]]) as usize;
-                best = Some((idx + 1, &self.arena[val_off..val_off + val_len as usize]));
+            node = self.nodes[next_idx as usize];
+            val_packed = decode_u32_le([node[0], node[1], node[2], node[3]]);
+            meta = decode_u32_le([node[4], node[5], node[6], node[7]]);
+
+            if (meta & NODE_TAIL_FLAG) != 0 {
+                let tail = self.node_tail(meta);
+                if let Some(tail_chars) =
+                    self.match_tail_slice(tail, &items[idx + 1..], &mut extract)
+                    && let Some(val) = self.node_val(val_packed)
+                {
+                    return Some((idx + 1 + tail_chars, val));
+                }
+                break;
             }
-            child_len = decode_u16_le([node[10], node[11]]) as usize;
+
+            if let Some(val) = self.node_val(val_packed) {
+                best = Some((idx + 1, val));
+            }
+            child_len = ((meta >> 20) & MAX_CHILD_LEN as u32) as usize;
             if child_len == 0 {
                 break;
             }
@@ -375,16 +523,23 @@ impl<'a> FrozenWordTrie<'a> {
             return None;
         }
         let first_ch = char_at(0)?;
-        let mut node_idx = self.find_root_child(first_ch)?;
-        let mut node = self.nodes[node_idx as usize];
-        let mut best: Option<(usize, &'a str)> = None;
+        let root_child = self.find_root_child(first_ch)?;
+        let mut node = self.nodes[root_child as usize];
+        let mut val_packed = decode_u32_le([node[0], node[1], node[2], node[3]]);
+        let mut meta = decode_u32_le([node[4], node[5], node[6], node[7]]);
 
-        let val_len = decode_u16_le([node[8], node[9]]);
-        if val_len != EMPTY_VAL_LEN {
-            let val_off = decode_u32_le([node[0], node[1], node[2], node[3]]) as usize;
-            best = Some((1, &self.arena[val_off..val_off + val_len as usize]));
+        if (meta & NODE_TAIL_FLAG) != 0 {
+            let tail = self.node_tail(meta);
+            if let Some(tail_chars) = self.match_tail_chars(tail, 1, max_len, &mut char_at)
+                && let Some(val) = self.node_val(val_packed)
+            {
+                return Some((1 + tail_chars, val));
+            }
+            return None;
         }
-        let mut child_len = decode_u16_le([node[10], node[11]]) as usize;
+
+        let mut best: Option<(usize, &'a str)> = self.node_val(val_packed).map(|val| (1, val));
+        let mut child_len = ((meta >> 20) & MAX_CHILD_LEN as u32) as usize;
         if child_len == 0 {
             return best;
         }
@@ -393,18 +548,29 @@ impl<'a> FrozenWordTrie<'a> {
             let Some(ch) = char_at(offset) else {
                 break;
             };
-            let child_start = decode_u32_le([node[4], node[5], node[6], node[7]]) as usize;
+            let child_start = (meta & MAX_CHILD_START) as usize;
             let Some(next_idx) = self.search_edges(child_start, child_len, ch as u32) else {
                 break;
             };
-            node_idx = next_idx;
-            node = self.nodes[node_idx as usize];
-            let val_len = decode_u16_le([node[8], node[9]]);
-            if val_len != EMPTY_VAL_LEN {
-                let val_off = decode_u32_le([node[0], node[1], node[2], node[3]]) as usize;
-                best = Some((offset + 1, &self.arena[val_off..val_off + val_len as usize]));
+            node = self.nodes[next_idx as usize];
+            val_packed = decode_u32_le([node[0], node[1], node[2], node[3]]);
+            meta = decode_u32_le([node[4], node[5], node[6], node[7]]);
+
+            if (meta & NODE_TAIL_FLAG) != 0 {
+                let tail = self.node_tail(meta);
+                if let Some(tail_chars) =
+                    self.match_tail_chars(tail, offset + 1, max_len, &mut char_at)
+                    && let Some(val) = self.node_val(val_packed)
+                {
+                    return Some((offset + 1 + tail_chars, val));
+                }
+                break;
             }
-            child_len = decode_u16_le([node[10], node[11]]) as usize;
+
+            if let Some(val) = self.node_val(val_packed) {
+                best = Some((offset + 1, val));
+            }
+            child_len = ((meta >> 20) & MAX_CHILD_LEN as u32) as usize;
             if child_len == 0 {
                 break;
             }
@@ -412,8 +578,77 @@ impl<'a> FrozenWordTrie<'a> {
         best
     }
 
+    pub fn for_each_entry<F>(&self, mut f: F)
+    where
+        F: FnMut(&str, &'a str),
+    {
+        if self.nodes.is_empty() || self.root_edge_len == 0 {
+            return;
+        }
+        let mut key_buf = String::with_capacity(64);
+        self.visit_children(0, self.root_edge_len, &mut key_buf, &mut f);
+    }
+
+    fn visit_children<F>(
+        &self,
+        child_start: usize,
+        child_len: usize,
+        key_buf: &mut String,
+        f: &mut F,
+    ) where
+        F: FnMut(&str, &'a str),
+    {
+        for edge_idx in child_start..child_start + child_len {
+            let code = decode_u32_le(self.edges[edge_idx]);
+            let ch = char::from_u32(code).expect("frozen trie edge char");
+            let saved_len = key_buf.len();
+            key_buf.push(ch);
+
+            let node = self.nodes[edge_idx + 1];
+            let val_packed = decode_u32_le([node[0], node[1], node[2], node[3]]);
+            let meta = decode_u32_le([node[4], node[5], node[6], node[7]]);
+
+            if (meta & NODE_TAIL_FLAG) != 0 {
+                key_buf.push_str(self.node_tail(meta));
+                if let Some(val) = self.node_val(val_packed) {
+                    f(key_buf.as_str(), val);
+                }
+            } else {
+                if let Some(val) = self.node_val(val_packed) {
+                    f(key_buf.as_str(), val);
+                }
+                let next_len = ((meta >> 20) & MAX_CHILD_LEN as u32) as usize;
+                if next_len > 0 {
+                    let next_start = (meta & MAX_CHILD_START) as usize;
+                    self.visit_children(next_start, next_len, key_buf, f);
+                }
+            }
+            key_buf.truncate(saved_len);
+        }
+    }
+
+    pub fn write_words_csv<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
+        let mut err: Option<io::Error> = None;
+        self.for_each_entry(|word, reading| {
+            if err.is_some() {
+                return;
+            }
+            if let Err(write_err) = write_csv_pair(writer, word, reading) {
+                err = Some(write_err);
+            }
+        });
+        match err {
+            Some(write_err) => Err(write_err),
+            None => Ok(()),
+        }
+    }
+
     pub fn byte_size(&self) -> usize {
-        self.cjk_roots.len() * 4 + self.nodes.len() * 12 + self.edges.len() * 8 + self.arena.len()
+        self.cjk_roots.len() * 2
+            + self.nodes.len() * 8
+            + self.edges.len() * 4
+            + self.tail_arena.len()
+            + self.arena.len()
     }
 }
 
@@ -425,28 +660,36 @@ pub struct FrozenBundle<'a> {
 
 impl<'a> FrozenBundle<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Self {
-        assert!(bytes.len() >= 68, "frozen bundle too small");
+        assert!(bytes.len() >= BUNDLE_HEADER_LEN, "frozen bundle too small");
         assert_eq!(&bytes[0..8], MAGIC_BUNDLE, "invalid frozen bundle magic");
 
         let char_cjk_off = read_u32(bytes, 8) as usize;
         let char_extra_off = read_u32(bytes, 12) as usize;
-        let char_extra_slots = read_u32(bytes, 16) as usize;
+        let char_extra_count = read_u32(bytes, 16) as usize;
         let char_idx_off = read_u32(bytes, 20) as usize;
         let char_idx_count = read_u32(bytes, 24) as usize;
         let char_arena_off = read_u32(bytes, 28) as usize;
         let char_arena_len = read_u32(bytes, 32) as usize;
+        let char_bmp_mask = u64::from(read_u32(bytes, 36)) | (u64::from(read_u32(bytes, 40)) << 32);
 
-        let word_roots_off = read_u32(bytes, 36) as usize;
-        let word_nodes_off = read_u32(bytes, 40) as usize;
-        let word_nodes_count = read_u32(bytes, 44) as usize;
-        let word_edges_off = read_u32(bytes, 48) as usize;
-        let word_edges_count = read_u32(bytes, 52) as usize;
-        let word_arena_off = read_u32(bytes, 56) as usize;
-        let word_arena_len = read_u32(bytes, 60) as usize;
+        let word_roots_off = read_u32(bytes, 44) as usize;
+        let word_root_edge_len = read_u32(bytes, 48) as usize;
+        let word_nodes_off = read_u32(bytes, 52) as usize;
+        let word_nodes_count = read_u32(bytes, 56) as usize;
+        let word_edges_off = read_u32(bytes, 60) as usize;
+        let word_edges_count = read_u32(bytes, 64) as usize;
+        let word_tail_arena_off = read_u32(bytes, 68) as usize;
+        let word_tail_arena_len = read_u32(bytes, 72) as usize;
+        let word_arena_off = read_u32(bytes, 76) as usize;
+        let word_arena_len = read_u32(bytes, 80) as usize;
 
         let char_arena =
             std::str::from_utf8(&bytes[char_arena_off..char_arena_off + char_arena_len])
                 .expect("frozen char arena UTF-8");
+        let word_tail_arena = std::str::from_utf8(
+            &bytes[word_tail_arena_off..word_tail_arena_off + word_tail_arena_len],
+        )
+        .expect("frozen word tail arena UTF-8");
         let word_arena =
             std::str::from_utf8(&bytes[word_arena_off..word_arena_off + word_arena_len])
                 .expect("frozen word arena UTF-8");
@@ -454,33 +697,45 @@ impl<'a> FrozenBundle<'a> {
         let (char_cjk, rem) = bytes[char_cjk_off..char_cjk_off + CJK_LEN * 2].as_chunks::<2>();
         debug_assert!(rem.is_empty());
         let (char_extra, rem) =
-            bytes[char_extra_off..char_extra_off + char_extra_slots * 8].as_chunks::<8>();
+            bytes[char_extra_off..char_extra_off + char_extra_count * 6].as_chunks::<6>();
         debug_assert!(rem.is_empty());
         let (char_idx, rem) =
             bytes[char_idx_off..char_idx_off + char_idx_count * 8].as_chunks::<8>();
         debug_assert!(rem.is_empty());
 
+        let mut ascii_mask = 0u128;
+        for entry in char_extra {
+            let code = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]);
+            if code >= 128 {
+                break;
+            }
+            ascii_mask |= 1u128 << code;
+        }
+
         let (word_roots, rem) =
-            bytes[word_roots_off..word_roots_off + CJK_LEN * 4].as_chunks::<4>();
+            bytes[word_roots_off..word_roots_off + CJK_LEN * 2].as_chunks::<2>();
         debug_assert!(rem.is_empty());
         let (word_nodes, rem) =
-            bytes[word_nodes_off..word_nodes_off + word_nodes_count * 12].as_chunks::<12>();
+            bytes[word_nodes_off..word_nodes_off + word_nodes_count * 8].as_chunks::<8>();
         debug_assert!(rem.is_empty());
         let (word_edges, rem) =
-            bytes[word_edges_off..word_edges_off + word_edges_count * 8].as_chunks::<8>();
+            bytes[word_edges_off..word_edges_off + word_edges_count * 4].as_chunks::<4>();
         debug_assert!(rem.is_empty());
 
         let chars = FrozenCharDict {
             cjk: char_cjk,
             extra: char_extra,
-            extra_mask: char_extra_slots.saturating_sub(1),
             readings_idx: char_idx,
             arena: char_arena,
+            ascii_mask,
+            bmp_page_mask: char_bmp_mask,
         };
         let words = FrozenWordTrie {
             cjk_roots: word_roots,
+            root_edge_len: word_root_edge_len,
             nodes: word_nodes,
             edges: word_edges,
+            tail_arena: word_tail_arena,
             arena: word_arena,
         };
         Self { chars, words }
@@ -714,7 +969,7 @@ fn parse_csv_pairs(csv_text: &str) -> Vec<(&str, &str)> {
 }
 
 fn pad4(buf: &mut Vec<u8>) {
-    while buf.len() % 4 != 0 {
+    while !buf.len().is_multiple_of(4) {
         buf.push(0);
     }
 }
@@ -727,24 +982,10 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
     }
     let word_rows = parse_csv_pairs(words_csv);
 
-    // 1. Build interned char readings + CJK table + non-CJK frozen hash.
-    let mut char_reading_intern: HashMap<String, u16> = HashMap::new();
-    let mut char_readings_idx: Vec<(u32, u16)> = Vec::new();
+    // 1. Build lossless interned char readings + CJK table + sorted non-CJK array.
+    let mut char_reading_intern: HashMap<&str, u16> = HashMap::new();
+    let mut char_readings_idx: Vec<(u32, u8, u8, u8)> = Vec::new();
     let mut char_arena = String::new();
-
-    let mut intern_char_reading = |reading: String| -> u16 {
-        if let Some(&id) = char_reading_intern.get(&reading) {
-            return id;
-        }
-        let off = u32::try_from(char_arena.len()).expect("char arena overflow");
-        let len = u16::try_from(reading.len()).expect("char reading overflow");
-        char_arena.push_str(&reading);
-        let id = u16::try_from(char_readings_idx.len()).expect("char unique readings exceeded u16");
-        assert!(id != EMPTY_CHAR_ID);
-        char_readings_idx.push((off, len));
-        char_reading_intern.insert(reading, id);
-        id
-    };
 
     let mut cjk_chars = vec![EMPTY_CHAR_ID; CJK_LEN];
     let mut extra_chars: Vec<(u32, u16)> = Vec::new();
@@ -758,7 +999,28 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
         if chars.next().is_some() {
             continue;
         }
-        let reading_id = intern_char_reading(normalize_first_reading(raw_pinyin));
+        let reading_id = if let Some(&id) = char_reading_intern.get(raw_pinyin) {
+            id
+        } else {
+            let first = normalize_first_reading(raw_pinyin);
+            let raw_len = u8::try_from(raw_pinyin.len()).expect("char raw reading exceeded u8");
+            let first_len = u8::try_from(first.len()).expect("char normalized reading exceeded u8");
+            let raw_off = u32::try_from(char_arena.len()).expect("char arena overflow");
+            char_arena.push_str(raw_pinyin);
+            let first_delta = if let Some(pos) = raw_pinyin.find(first.as_str()) {
+                u8::try_from(pos).expect("first reading offset exceeded u8")
+            } else {
+                char_arena.push_str(&first);
+                raw_len
+            };
+            let id =
+                u16::try_from(char_readings_idx.len()).expect("char unique readings exceeded u16");
+            assert!(id != EMPTY_CHAR_ID);
+            char_readings_idx.push((raw_off, raw_len, first_delta, first_len));
+            char_reading_intern.insert(raw_pinyin, id);
+            id
+        };
+
         let code = ch as u32;
         if (CJK_START..=CJK_END).contains(&code) {
             cjk_chars[(code - CJK_START) as usize] = reading_id;
@@ -770,25 +1032,18 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
         }
     }
 
-    let extra_slots = if extra_chars.is_empty() {
-        0usize
-    } else {
-        ((extra_chars.len() * 10) / 7 + 1).next_power_of_two()
-    };
-    let mut extra_table = vec![(EMPTY_CP, EMPTY_CHAR_ID); extra_slots];
-    let extra_mask = extra_slots.saturating_sub(1);
-    for (code, reading_id) in extra_chars {
-        let mut slot = (hash_u32(code) as usize) & extra_mask;
-        while extra_table[slot].0 != EMPTY_CP {
-            slot = (slot + 1) & extra_mask;
+    extra_chars.sort_unstable_by_key(|&(code, _)| code);
+    let mut char_bmp_mask = 0u64;
+    for &(code, _) in &extra_chars {
+        if code < 0x1_0000 {
+            char_bmp_mask |= 1u64 << (code >> 10);
         }
-        extra_table[slot] = (code, reading_id);
     }
 
-    // 2. Build interned flat frozen word trie.
-    let mut word_val_intern: HashMap<String, (u32, u16)> = HashMap::new();
+    // 2. Build interned tail-compressed flat frozen word trie.
+    let mut word_val_intern: HashMap<String, (u32, u8)> = HashMap::new();
     let mut word_arena = String::new();
-    let mut dedup_words: HashMap<&str, (u32, u16)> = HashMap::with_capacity(word_rows.len());
+    let mut dedup_words: HashMap<&str, (u32, u8)> = HashMap::with_capacity(word_rows.len());
 
     for (word, raw_pinyin) in word_rows {
         if word.is_empty() {
@@ -799,8 +1054,15 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
             existing
         } else {
             let off = u32::try_from(word_arena.len()).expect("word value arena overflow");
-            let len = u16::try_from(reading.len()).expect("word reading len overflow");
-            assert!(len != EMPTY_VAL_LEN);
+            assert!(
+                off <= MAX_VAL_OFF,
+                "word value arena exceeded 24-bit offset limit"
+            );
+            let len = u8::try_from(reading.len()).expect("word reading len exceeded u8");
+            assert!(
+                len != EMPTY_VAL_LEN,
+                "word reading len collided with EMPTY_VAL_LEN"
+            );
             word_arena.push_str(&reading);
             let span = (off, len);
             word_val_intern.insert(reading, span);
@@ -809,14 +1071,17 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
         dedup_words.insert(word, span);
     }
 
-    let mut sorted_words: Vec<(&str, (u32, u16))> = dedup_words.into_iter().collect();
+    let mut sorted_words: Vec<(&str, (u32, u8))> = dedup_words.into_iter().collect();
     sorted_words.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
-    let estimated = sorted_words.len().saturating_mul(3) / 2 + 1;
-    let mut nodes: Vec<(u32, u32, u16, u16)> = Vec::with_capacity(estimated);
-    let mut edges: Vec<(u32, u32)> = Vec::with_capacity(estimated);
-    nodes.push((0, 0, EMPTY_VAL_LEN, 0));
+    let estimated = sorted_words.len() + sorted_words.len() / 4 + 1;
+    let mut nodes: Vec<(u32, u32)> = Vec::with_capacity(estimated);
+    let mut edges: Vec<u32> = Vec::with_capacity(estimated);
+    let mut tail_intern: HashMap<&str, (u32, u8)> = HashMap::new();
+    let mut tail_arena = String::new();
+    nodes.push((EMPTY_VAL_PACKED, 0));
 
+    let mut root_edge_len = 0u32;
     let mut queue: Vec<(u32, usize, usize, usize)> = Vec::with_capacity(estimated);
     if !sorted_words.is_empty() {
         queue.push((0, 0, sorted_words.len(), 0));
@@ -826,10 +1091,37 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
         let (node_idx, mut lo, hi, byte_offset) = queue[head];
         head += 1;
 
+        if node_idx != 0 && hi - lo == 1 {
+            let (word, (val_off, val_len)) = sorted_words[lo];
+            if word.len() > byte_offset {
+                let tail = &word[byte_offset..];
+                if tail.len() <= MAX_TAIL_LEN {
+                    let (tail_off, tail_len) = if let Some(&existing) = tail_intern.get(tail) {
+                        existing
+                    } else {
+                        let off = u32::try_from(tail_arena.len()).expect("tail arena overflow");
+                        assert!(
+                            off <= MAX_TAIL_OFF,
+                            "frozen trie tail arena exceeded 23-bit offset limit"
+                        );
+                        let len = u8::try_from(tail.len()).expect("tail len exceeded u8");
+                        tail_arena.push_str(tail);
+                        let span = (off, len);
+                        tail_intern.insert(tail, span);
+                        span
+                    };
+                    nodes[node_idx as usize] = (
+                        pack_node_val(val_off, val_len),
+                        NODE_TAIL_FLAG | (u32::from(tail_len) << 23) | tail_off,
+                    );
+                    continue;
+                }
+            }
+        }
+
         if sorted_words[lo].0.len() == byte_offset {
             let (val_off, val_len) = sorted_words[lo].1;
-            nodes[node_idx as usize].0 = val_off;
-            nodes[node_idx as usize].2 = val_len;
+            nodes[node_idx as usize].0 = pack_node_val(val_off, val_len);
             lo += 1;
         }
 
@@ -857,40 +1149,59 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
             }
 
             let child_idx = u32::try_from(nodes.len()).expect("frozen trie node overflow");
-            nodes.push((0, 0, EMPTY_VAL_LEN, 0));
-            edges.push((ch as u32, child_idx));
+            debug_assert_eq!(child_idx as usize, edges.len() + 1);
+            nodes.push((EMPTY_VAL_PACKED, 0));
+            edges.push(ch as u32);
             queue.push((child_idx, i, group_end, next_offset));
             i = group_end;
         }
 
-        let child_len = u16::try_from(edges.len() - child_start as usize)
-            .expect("frozen trie node child_len exceeded u16");
-        nodes[node_idx as usize].1 = child_start;
-        nodes[node_idx as usize].3 = child_len;
+        let child_len = edges.len() - child_start as usize;
+        if node_idx == 0 {
+            assert_eq!(child_start, 0);
+            root_edge_len = u32::try_from(child_len).expect("frozen trie root edge len overflow");
+            assert!(
+                root_edge_len < u32::from(EMPTY_ROOT_NODE),
+                "frozen trie root edge len exceeded u16 limit"
+            );
+            nodes[0].1 = 0;
+        } else if child_len == 0 {
+            nodes[node_idx as usize].1 = 0;
+        } else {
+            assert!(
+                child_start <= MAX_CHILD_START,
+                "frozen trie child_start exceeded 20-bit limit"
+            );
+            assert!(
+                child_len <= MAX_CHILD_LEN,
+                "frozen trie child_len exceeded 11-bit limit"
+            );
+            nodes[node_idx as usize].1 = ((child_len as u32) << 20) | child_start;
+        }
     }
 
-    let mut word_cjk_roots = vec![EMPTY_NODE; CJK_LEN];
-    let root_start = nodes[0].1 as usize;
-    let root_len = nodes[0].3 as usize;
-    for &(code, child) in &edges[root_start..root_start + root_len] {
+    let mut word_cjk_roots = vec![EMPTY_ROOT_NODE; CJK_LEN];
+    for (edge_idx, &code) in edges[..root_edge_len as usize].iter().enumerate() {
         if (CJK_START..=CJK_END).contains(&code) {
-            word_cjk_roots[(code - CJK_START) as usize] = child;
+            word_cjk_roots[(code - CJK_START) as usize] = (edge_idx + 1) as u16;
         }
     }
 
     // 3. Serialize bundle with 4-byte aligned sections.
     let mut out = Vec::with_capacity(
-        68 + CJK_LEN * 2
-            + extra_slots * 8
+        BUNDLE_HEADER_LEN
+            + CJK_LEN * 2
+            + extra_chars.len() * 6
             + char_readings_idx.len() * 8
             + char_arena.len()
-            + CJK_LEN * 4
-            + nodes.len() * 12
-            + edges.len() * 8
+            + CJK_LEN * 2
+            + nodes.len() * 8
+            + edges.len() * 4
+            + tail_arena.len()
             + word_arena.len()
             + 64,
     );
-    out.extend_from_slice(&[0u8; 68]);
+    out.extend_from_slice(&[0u8; BUNDLE_HEADER_LEN]);
 
     pad4(&mut out);
     let char_cjk_off = u32::try_from(out.len()).unwrap();
@@ -900,18 +1211,19 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
 
     pad4(&mut out);
     let char_extra_off = u32::try_from(out.len()).unwrap();
-    for (code, id) in extra_table {
-        push_u32(&mut out, code);
-        push_u16(&mut out, id);
-        push_u16(&mut out, 0);
+    for (code, id) in &extra_chars {
+        push_u32(&mut out, *code);
+        push_u16(&mut out, *id);
     }
 
     pad4(&mut out);
     let char_idx_off = u32::try_from(out.len()).unwrap();
-    for (off, len) in &char_readings_idx {
-        push_u32(&mut out, *off);
-        push_u16(&mut out, *len);
-        push_u16(&mut out, 0);
+    for &(raw_off, raw_len, first_delta, first_len) in &char_readings_idx {
+        push_u32(&mut out, raw_off);
+        out.push(raw_len);
+        out.push(first_delta);
+        out.push(first_len);
+        out.push(0);
     }
 
     pad4(&mut out);
@@ -921,24 +1233,25 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
     pad4(&mut out);
     let word_roots_off = u32::try_from(out.len()).unwrap();
     for root in word_cjk_roots {
-        push_u32(&mut out, root);
+        push_u16(&mut out, root);
     }
 
     pad4(&mut out);
     let word_nodes_off = u32::try_from(out.len()).unwrap();
-    for (val_off, child_start, val_len, child_len) in &nodes {
-        push_u32(&mut out, *val_off);
-        push_u32(&mut out, *child_start);
-        push_u16(&mut out, *val_len);
-        push_u16(&mut out, *child_len);
+    for &(val_packed, meta) in &nodes {
+        push_u32(&mut out, val_packed);
+        push_u32(&mut out, meta);
     }
 
     pad4(&mut out);
     let word_edges_off = u32::try_from(out.len()).unwrap();
-    for (ch, child) in &edges {
-        push_u32(&mut out, *ch);
-        push_u32(&mut out, *child);
+    for &ch in &edges {
+        push_u32(&mut out, ch);
     }
+
+    pad4(&mut out);
+    let word_tail_arena_off = u32::try_from(out.len()).unwrap();
+    out.extend_from_slice(tail_arena.as_bytes());
 
     pad4(&mut out);
     let word_arena_off = u32::try_from(out.len()).unwrap();
@@ -946,22 +1259,26 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
 
     // Write header.
     out[0..8].copy_from_slice(MAGIC_BUNDLE);
-    let header_vals: [u32; 15] = [
+    let header_vals: [u32; 19] = [
         char_cjk_off,
         char_extra_off,
-        u32::try_from(extra_slots).unwrap(),
+        u32::try_from(extra_chars.len()).unwrap(),
         char_idx_off,
         u32::try_from(char_readings_idx.len()).unwrap(),
         char_arena_off,
         u32::try_from(char_arena.len()).unwrap(),
+        char_bmp_mask as u32,
+        (char_bmp_mask >> 32) as u32,
         word_roots_off,
+        root_edge_len,
         word_nodes_off,
         u32::try_from(nodes.len()).unwrap(),
         word_edges_off,
         u32::try_from(edges.len()).unwrap(),
+        word_tail_arena_off,
+        u32::try_from(tail_arena.len()).unwrap(),
         word_arena_off,
         u32::try_from(word_arena.len()).unwrap(),
-        0,
     ];
     for (i, val) in header_vals.iter().enumerate() {
         let pos = 8 + i * 4;
@@ -1144,29 +1461,74 @@ mod tests {
 
     #[test]
     fn frozen_bundle_and_hash_match_roundtrip() {
-        let mapping = "〇,|ling|yuan|\n葛,|ge|\n优,|you|\n𰻞,|bian|\n";
-        let words = "葛,singleton\n葛优,ge you\n葛优躺,ge you tang\n𰻞优,bian you\n";
+        let mapping = "〇,|ling|yuan|\n葛,|ge|\n优,|YOU|you2|\n𰻞,|bian|\n";
+        let words = "葛,singleton\n葛优,ge you\n葛优躺沙发,ge you tang sha fa\n𰻞优,bian you\n䗖𬟽,di dong\n";
 
         let bundle_bytes = build_frozen_bundle_bytes(mapping, words);
         let bundle = FrozenBundle::from_bytes(&bundle_bytes);
         assert_eq!(bundle.chars.get('〇'), Some("ling"));
         assert_eq!(bundle.chars.get('葛'), Some("ge"));
+        assert_eq!(bundle.chars.get('优'), Some("you"));
         assert_eq!(bundle.chars.get('𰻞'), Some("bian"));
         assert_eq!(bundle.chars.get(' '), Some(""));
         assert_eq!(bundle.chars.get('未'), None);
+        assert_eq!(bundle.chars.get(','), None);
+        assert_eq!(bundle.chars.get('，'), None);
         assert!(bundle.chars.contains_char('〇'));
         assert!(bundle.chars.contains_char('葛'));
+        assert!(bundle.chars.contains_char(' '));
         assert!(!bundle.chars.contains_char('未'));
+        assert!(!bundle.chars.contains_char(','));
+        assert!(!bundle.chars.contains_char('，'));
 
         let mut unaligned = vec![0u8; 1 + bundle_bytes.len()];
         unaligned[1..].copy_from_slice(&bundle_bytes);
         let unaligned_bundle = FrozenBundle::from_bytes(&unaligned[1..]);
         assert_eq!(unaligned_bundle.chars.get('葛'), Some("ge"));
+        assert_eq!(unaligned_bundle.chars.get('优'), Some("you"));
+
+        let mut derived_chars: HashMap<char, &str> = HashMap::new();
+        unaligned_bundle.chars.for_each_raw_entry(|ch, raw| {
+            assert!(derived_chars.insert(ch, raw).is_none());
+        });
+        assert_eq!(derived_chars.get(&'〇'), Some(&"|ling|yuan|"));
+        assert_eq!(derived_chars.get(&'葛'), Some(&"|ge|"));
+        assert_eq!(derived_chars.get(&'优'), Some(&"|YOU|you2|"));
+        assert_eq!(derived_chars.get(&'𰻞'), Some(&"|bian|"));
+        assert_eq!(derived_chars.get(&' '), Some(&" "));
+        assert_eq!(derived_chars.len(), 5);
+
+        let mut derived_words: Vec<(String, &str)> = Vec::new();
+        unaligned_bundle
+            .words
+            .for_each_entry(|w, p| derived_words.push((w.to_string(), p)));
+        assert_eq!(
+            derived_words,
+            vec![
+                ("䗖𬟽".to_string(), "di dong"),
+                ("葛".to_string(), "singleton"),
+                ("葛优".to_string(), "ge you"),
+                ("葛优躺沙发".to_string(), "ge you tang sha fa"),
+                ("𰻞优".to_string(), "bian you"),
+            ]
+        );
 
         let hash_bytes = build_frozen_word_hash_bytes(words);
         let word_hash = FrozenWordHash::from_bytes(&hash_bytes);
 
-        for probe in ["葛优躺着", "葛优啊", "葛啊", "𰻞优", "未知"] {
+        for probe in [
+            "葛优躺沙发吗",
+            "葛优躺沙",
+            "葛优躺着",
+            "葛优啊",
+            "葛啊",
+            "𰻞优",
+            "𰻞啊",
+            "𰻞",
+            "䗖𬟽",
+            "䗖",
+            "未知",
+        ] {
             let chars: Vec<char> = probe.chars().collect();
             let trie_match = bundle
                 .words
@@ -1183,10 +1545,115 @@ mod tests {
                 hash_match
             );
         }
-        let probe: Vec<char> = "葛优躺着".chars().collect();
+        let probe: Vec<char> = "葛优躺沙发吗".chars().collect();
         assert_eq!(
             bundle.words.longest_match_slice(&probe, |&c| Some(c)),
-            Some((3, "ge you tang"))
+            Some((5, "ge you tang sha fa"))
+        );
+        // Interrupted mid-tail (extract returning None) must fall back to ancestor match.
+        let interrupted = [
+            Some('葛'),
+            Some('优'),
+            Some('躺'),
+            Some('沙'),
+            None,
+            Some('发'),
+        ];
+        assert_eq!(
+            bundle.words.longest_match_slice(&interrupted, |&item| item),
+            Some((2, "ge you"))
+        );
+    }
+
+    #[test]
+    fn frozen_bundle_handles_empty_and_long_tail_and_csv_escaping() {
+        let empty_bytes = build_frozen_bundle_bytes("", "");
+        let empty = FrozenBundle::from_bytes(&empty_bytes);
+        assert_eq!(empty.chars.get(' '), Some(""));
+        assert_eq!(empty.chars.get('葛'), None);
+        assert_eq!(empty.words.longest_match_slice(&['葛'], |&c| Some(c)), None);
+        let mut word_count = 0usize;
+        empty.words.for_each_entry(|_, _| word_count += 1);
+        assert_eq!(word_count, 0);
+
+        let mut csv_out = Vec::new();
+        empty.chars.write_mapping_csv(&mut csv_out).unwrap();
+        assert_eq!(String::from_utf8(csv_out).unwrap(), "\" \",\" \"\n");
+
+        let mut escaped = Vec::new();
+        write_csv_pair(&mut escaped, "a,b", "c\"d").unwrap();
+        write_csv_pair(&mut escaped, "k", "").unwrap();
+        assert_eq!(
+            String::from_utf8(escaped).unwrap(),
+            "\"a,b\",\"c\"\"d\"\nk,\"\"\n"
+        );
+
+        // Single word longer than 255-byte tail limit must fall back cleanly to normal nodes.
+        let long_word = "汉".repeat(100);
+        let long_csv = format!("{long_word},han\n");
+        let long_bytes = build_frozen_bundle_bytes("", &long_csv);
+        let long_bundle = FrozenBundle::from_bytes(&long_bytes);
+        let probe: Vec<char> = long_word.chars().collect();
+        assert_eq!(
+            long_bundle.words.longest_match_slice(&probe, |&c| Some(c)),
+            Some((100, "han"))
+        );
+        let mut derived = Vec::new();
+        long_bundle
+            .words
+            .for_each_entry(|w, p| derived.push((w.to_string(), p)));
+        assert_eq!(derived, vec![(long_word, "han")]);
+    }
+
+    #[test]
+    fn real_csv_roundtrip_derives_exact_rows() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mapping_csv = std::fs::read_to_string(manifest_dir.join("sql/data/pinyin_mapping.csv"))
+            .expect("read sql/data/pinyin_mapping.csv");
+        let words_csv = std::fs::read_to_string(manifest_dir.join("sql/data/pinyin_words.csv"))
+            .expect("read sql/data/pinyin_words.csv");
+
+        let bundle_bytes = build_frozen_bundle_bytes(&mapping_csv, &words_csv);
+        let bundle = FrozenBundle::from_bytes(&bundle_bytes);
+
+        let mut expected_mapping: HashMap<char, &str> = HashMap::new();
+        for (k, v) in parse_csv_pairs(&mapping_csv) {
+            let mut chars = k.chars();
+            let ch = chars.next().expect("mapping key char");
+            assert!(chars.next().is_none(), "single char key expected");
+            expected_mapping.insert(ch, v);
+        }
+        expected_mapping.entry(' ').or_insert(" ");
+
+        let mut derived_mapping: HashMap<char, &str> = HashMap::new();
+        bundle.chars.for_each_raw_entry(|ch, raw| {
+            assert!(
+                derived_mapping.insert(ch, raw).is_none(),
+                "duplicate char in derived mapping: {ch:?}"
+            );
+        });
+        assert_eq!(derived_mapping.len(), expected_mapping.len());
+        assert_eq!(derived_mapping, expected_mapping);
+
+        let mut expected_words: Vec<(&str, &str)> = parse_csv_pairs(&words_csv);
+        expected_words.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        let mut derived_words: Vec<(String, &str)> = Vec::with_capacity(expected_words.len());
+        bundle.words.for_each_entry(|word, reading| {
+            derived_words.push((word.to_string(), reading));
+        });
+        assert_eq!(derived_words.len(), expected_words.len());
+        for ((dw, dr), (ew, er)) in derived_words.iter().zip(expected_words.iter()) {
+            assert_eq!(dw.as_str(), *ew);
+            assert_eq!(*dr, *er);
+        }
+
+        // Compact lossless bundle must stay smaller than the raw mapping + words CSVs.
+        assert!(
+            bundle_bytes.len() < mapping_csv.len() + words_csv.len(),
+            "bundle {} B was not smaller than raw CSVs {} B",
+            bundle_bytes.len(),
+            mapping_csv.len() + words_csv.len()
         );
     }
 }

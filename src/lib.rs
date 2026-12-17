@@ -21,7 +21,7 @@ mod extension {
     use std::collections::{HashMap, HashSet};
     use std::ffi::{c_char, c_int};
     use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    use std::io::{self, BufWriter, Write};
     use std::mem::{ManuallyDrop, MaybeUninit};
     use std::process;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,9 +32,7 @@ mod extension {
     use pgrx::prelude::*;
 
     const DICTIONARY_SCHEMA: &str = "pinyin";
-    const EMBEDDED_MAPPING_CSV: &str = include_str!("../sql/data/pinyin_mapping.csv");
     const EMBEDDED_TOKEN_CSV: &str = include_str!("../sql/data/pinyin_token.csv");
-    const EMBEDDED_WORDS_CSV: &str = include_str!("../sql/data/pinyin_words.csv");
     include!(concat!(env!("OUT_DIR"), "/embedded_dict_digest.rs"));
 
     #[repr(C, align(8))]
@@ -300,24 +298,6 @@ mod extension {
         })
     }
 
-    fn parse_embedded_string_rows(csv_text: &str, csv_name: &str) -> Vec<(String, String)> {
-        let mut rows = Vec::new();
-        for (idx, line) in csv_text.lines().enumerate() {
-            let row = line.trim_end_matches('\r');
-            if row.is_empty() {
-                continue;
-            }
-            let Some((first, second)) = row.split_once(',') else {
-                error!(
-                    "failed parsing embedded {csv_name} CSV at line {}: invalid two-column format",
-                    idx + 1
-                );
-            };
-            rows.push((first.to_string(), second.to_string()));
-        }
-        rows
-    }
-
     fn parse_embedded_token_rows(csv_text: &str) -> Vec<(String, i16)> {
         let mut rows = Vec::new();
         for (idx, line) in csv_text.lines().enumerate() {
@@ -340,27 +320,60 @@ mod extension {
         rows
     }
 
-    fn bulk_insert_string_rows(
-        table: &str,
-        key_col: &str,
-        value_col: &str,
-        rows: &[(String, String)],
-    ) {
-        for chunk in rows.chunks(400) {
-            let mut values = String::new();
-            for (idx, (key, value)) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    values.push(',');
-                }
-                values.push_str(&format!("({}, {})", sql_literal(key), sql_literal(value)));
+    struct BatchInserter<'a> {
+        table: &'a str,
+        key_col: &'a str,
+        value_col: &'a str,
+        values: String,
+        count: usize,
+    }
+
+    impl<'a> BatchInserter<'a> {
+        fn new(table: &'a str, key_col: &'a str, value_col: &'a str) -> Self {
+            Self {
+                table,
+                key_col,
+                value_col,
+                values: String::with_capacity(16 * 1024),
+                count: 0,
+            }
+        }
+
+        fn push(&mut self, key: &str, value: &str) {
+            if self.count > 0 {
+                self.values.push(',');
+            }
+            self.values.push('(');
+            self.values.push_str(&sql_literal(key));
+            self.values.push(',');
+            self.values.push_str(&sql_literal(value));
+            self.values.push(')');
+            self.count += 1;
+            if self.count >= 400 {
+                self.flush();
+            }
+        }
+
+        fn flush(&mut self) {
+            if self.count == 0 {
+                return;
             }
             let sql = format!(
-                "INSERT INTO {table} ({key_col}, {value_col}) VALUES {values} \
-                 ON CONFLICT ({key_col}) DO UPDATE SET {value_col} = EXCLUDED.{value_col}"
+                "INSERT INTO {} ({}, {}) VALUES {} \
+                 ON CONFLICT ({}) DO UPDATE SET {} = EXCLUDED.{}",
+                self.table,
+                self.key_col,
+                self.value_col,
+                self.values,
+                self.key_col,
+                self.value_col,
+                self.value_col,
             );
             if let Err(err) = Spi::run(&sql) {
-                error!("failed bulk insert into {table}: {err}");
+                error!("failed bulk insert into {}: {err}", self.table);
             }
+            self.values.clear();
+            self.count = 0;
         }
     }
 
@@ -383,7 +396,10 @@ mod extension {
         }
     }
 
-    fn write_temp_csv(prefix: &str, csv_text: &str) -> Result<String, String> {
+    fn write_temp_csv_with<F>(prefix: &str, writer_fn: F) -> Result<String, String>
+    where
+        F: FnOnce(&mut BufWriter<fs::File>) -> io::Result<()>,
+    {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -395,12 +411,14 @@ mod extension {
             now,
             seq
         );
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
             .map_err(|err| format!("failed creating {path}: {err}"))?;
-        if let Err(err) = file.write_all(csv_text.as_bytes()) {
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        if let Err(err) = writer_fn(&mut writer).and_then(|_| writer.flush()) {
+            drop(writer);
             let _ = fs::remove_file(&path);
             return Err(format!("failed writing {path}: {err}"));
         }
@@ -434,16 +452,19 @@ mod extension {
         .unwrap_or(false)
     }
 
-    fn try_copy_csv_to_table(
+    fn try_copy_csv_with_to_table<F>(
         table: &str,
         columns: &str,
         prefix: &str,
-        csv_text: &str,
-    ) -> Result<(), String> {
+        writer_fn: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&mut BufWriter<fs::File>) -> io::Result<()>,
+    {
         if !can_copy_from_server_file() {
             return Err("current role cannot COPY from server files".to_string());
         }
-        let path = write_temp_csv(prefix, csv_text)?;
+        let path = write_temp_csv_with(prefix, writer_fn)?;
         let _guard = TempFileGuard(path.clone());
         let sql = format!(
             "COPY {table} ({columns}) FROM {} WITH (FORMAT csv, HEADER false)",
@@ -463,51 +484,53 @@ mod extension {
             error!("failed truncating dictionary tables before seed: {err}");
         }
 
-        let copy_attempt = try_copy_csv_to_table(
+        let bundle = embedded_frozen_bundle();
+        let copy_attempt = try_copy_csv_with_to_table(
             &format!("{DICTIONARY_SCHEMA}.pinyin_mapping"),
             "character, pinyin",
             "mapping",
-            EMBEDDED_MAPPING_CSV,
+            |writer| bundle.chars.write_mapping_csv(writer),
         )
         .and_then(|_| {
-            try_copy_csv_to_table(
+            try_copy_csv_with_to_table(
                 &format!("{DICTIONARY_SCHEMA}.pinyin_token"),
                 "character, category",
                 "token",
-                EMBEDDED_TOKEN_CSV,
+                |writer| writer.write_all(EMBEDDED_TOKEN_CSV.as_bytes()),
             )
         })
         .and_then(|_| {
-            try_copy_csv_to_table(
+            try_copy_csv_with_to_table(
                 &format!("{DICTIONARY_SCHEMA}.pinyin_words"),
                 "word, pinyin",
                 "words",
-                EMBEDDED_WORDS_CSV,
+                |writer| bundle.words.write_words_csv(writer),
             )
         });
 
         if let Err(copy_err) = copy_attempt {
-            let mapping_rows = parse_embedded_string_rows(EMBEDDED_MAPPING_CSV, "mapping");
             let token_rows = parse_embedded_token_rows(EMBEDDED_TOKEN_CSV);
-            let word_rows = parse_embedded_string_rows(EMBEDDED_WORDS_CSV, "word");
 
             if let Err(err) = Spi::run(&truncate_sql) {
                 error!("failed truncating dictionary tables for fallback insert: {err}");
             }
 
-            bulk_insert_string_rows(
-                &format!("{DICTIONARY_SCHEMA}.pinyin_mapping"),
-                "character",
-                "pinyin",
-                &mapping_rows,
-            );
+            let mapping_table = format!("{DICTIONARY_SCHEMA}.pinyin_mapping");
+            let mut mapping_inserter = BatchInserter::new(&mapping_table, "character", "pinyin");
+            let mut ch_buf = [0u8; 4];
+            bundle.chars.for_each_raw_entry(|ch, raw| {
+                mapping_inserter.push(ch.encode_utf8(&mut ch_buf), raw);
+            });
+            mapping_inserter.flush();
+
             bulk_insert_token_rows(&format!("{DICTIONARY_SCHEMA}.pinyin_token"), &token_rows);
-            bulk_insert_string_rows(
-                &format!("{DICTIONARY_SCHEMA}.pinyin_words"),
-                "word",
-                "pinyin",
-                &word_rows,
-            );
+
+            let words_table = format!("{DICTIONARY_SCHEMA}.pinyin_words");
+            let mut words_inserter = BatchInserter::new(&words_table, "word", "pinyin");
+            bundle.words.for_each_entry(|word, reading| {
+                words_inserter.push(word, reading);
+            });
+            words_inserter.flush();
 
             warning!("COPY-based dictionary seed failed, fallback to INSERT: {copy_err}");
         }
@@ -1981,26 +2004,27 @@ mod extension {
             error!("failed creating upgrade staging tables: {err}");
         }
 
-        let copy_attempt = try_copy_csv_to_table(
+        let bundle = embedded_frozen_bundle();
+        let copy_attempt = try_copy_csv_with_to_table(
             "pg_temp.pinyin_upgrade_stage_mapping",
             "character, pinyin",
             "upg_mapping",
-            EMBEDDED_MAPPING_CSV,
+            |writer| bundle.chars.write_mapping_csv(writer),
         )
         .and_then(|_| {
-            try_copy_csv_to_table(
+            try_copy_csv_with_to_table(
                 "pg_temp.pinyin_upgrade_stage_token",
                 "character, category",
                 "upg_token",
-                EMBEDDED_TOKEN_CSV,
+                |writer| writer.write_all(EMBEDDED_TOKEN_CSV.as_bytes()),
             )
         })
         .and_then(|_| {
-            try_copy_csv_to_table(
+            try_copy_csv_with_to_table(
                 "pg_temp.pinyin_upgrade_stage_words",
                 "word, pinyin",
                 "upg_words",
-                EMBEDDED_WORDS_CSV,
+                |writer| bundle.words.write_words_csv(writer),
             )
         });
 
@@ -2011,22 +2035,26 @@ mod extension {
             if let Err(err) = Spi::run(truncate) {
                 error!("failed truncating upgrade stage tables for fallback: {err}");
             }
-            let mapping_rows = parse_embedded_string_rows(EMBEDDED_MAPPING_CSV, "mapping");
             let token_rows = parse_embedded_token_rows(EMBEDDED_TOKEN_CSV);
-            let word_rows = parse_embedded_string_rows(EMBEDDED_WORDS_CSV, "word");
-            bulk_insert_string_rows(
+            let mut mapping_inserter = BatchInserter::new(
                 "pg_temp.pinyin_upgrade_stage_mapping",
                 "character",
                 "pinyin",
-                &mapping_rows,
             );
+            let mut ch_buf = [0u8; 4];
+            bundle.chars.for_each_raw_entry(|ch, raw| {
+                mapping_inserter.push(ch.encode_utf8(&mut ch_buf), raw);
+            });
+            mapping_inserter.flush();
+
             bulk_insert_token_rows("pg_temp.pinyin_upgrade_stage_token", &token_rows);
-            bulk_insert_string_rows(
-                "pg_temp.pinyin_upgrade_stage_words",
-                "word",
-                "pinyin",
-                &word_rows,
-            );
+
+            let mut words_inserter =
+                BatchInserter::new("pg_temp.pinyin_upgrade_stage_words", "word", "pinyin");
+            bundle.words.for_each_entry(|word, reading| {
+                words_inserter.push(word, reading);
+            });
+            words_inserter.flush();
             warning!("COPY-based upgrade staging failed, fallback to INSERT: {copy_err}");
         }
 
@@ -3350,6 +3378,73 @@ $pinyin_initials_phrase$;
             .expect("SPI failed")
             .expect("no row");
             assert!(discovered_ok >= 2);
+        }
+
+        #[pg_test]
+        fn test_bundle_derived_table_parity_and_batch_fallback() {
+            Spi::run(
+                "LOCK TABLE pinyin.pinyin_mapping, pinyin.pinyin_token, pinyin.pinyin_words IN SHARE ROW EXCLUSIVE MODE",
+            )
+            .expect("lock failed");
+            let mapping_count = Spi::get_one::<i64>("SELECT count(*) FROM pinyin.pinyin_mapping")
+                .expect("SPI failed")
+                .expect("no row");
+            let words_count = Spi::get_one::<i64>("SELECT count(*) FROM pinyin.pinyin_words")
+                .expect("SPI failed")
+                .expect("no row");
+            let token_count = Spi::get_one::<i64>("SELECT count(*) FROM pinyin.pinyin_token")
+                .expect("SPI failed")
+                .expect("no row");
+            assert_eq!(mapping_count, 44_436);
+            assert_eq!(words_count, 196_237);
+            assert_eq!(token_count, 447);
+
+            for (ch, expected) in [
+                ("〇", "|ling|yuan|xing|"),
+                (" ", " "),
+                ("葛", "|ge|"),
+                ("𰻞", "|biang|"),
+            ] {
+                let actual = Spi::get_one::<String>(&format!(
+                    "SELECT pinyin FROM pinyin.pinyin_mapping WHERE character = {}",
+                    super::sql_literal(ch)
+                ))
+                .expect("SPI failed")
+                .expect("missing mapping row");
+                assert_eq!(actual, expected, "mapping mismatch for {ch:?}");
+            }
+
+            let diff_rows = Spi::get_one::<i64>(
+                "SELECT COALESCE(SUM(inserted_rows + updated_rows + preserved_custom_rows + deleted_rows), 0)::bigint \
+                 FROM public.pinyin_upgrade_dictionary('sync')",
+            )
+            .expect("SPI failed")
+            .expect("no row");
+            assert_eq!(diff_rows, 0);
+
+            // Verify streaming BatchInserter fallback on >400 rows including quotes, spaces, and non-BMP chars.
+            Spi::run(
+                "CREATE TEMP TABLE pg_pinyin_batch_probe (k text PRIMARY KEY, v text NOT NULL) ON COMMIT DROP",
+            )
+            .expect("create temp probe table failed");
+            let mut inserter = super::BatchInserter::new("pg_temp.pg_pinyin_batch_probe", "k", "v");
+            for idx in 0..405 {
+                inserter.push(&format!("k'{idx}"), &format!("|v'{idx}|"));
+            }
+            inserter.push(" ", " ");
+            inserter.push("𰻞", "|bian|");
+            inserter.flush();
+
+            let probe_count =
+                Spi::get_one::<i64>("SELECT count(*) FROM pg_temp.pg_pinyin_batch_probe")
+                    .expect("SPI failed")
+                    .expect("no row");
+            assert_eq!(probe_count, 407);
+            let space_val =
+                Spi::get_one::<String>("SELECT v FROM pg_temp.pg_pinyin_batch_probe WHERE k = ' '")
+                    .expect("SPI failed")
+                    .expect("missing space probe");
+            assert_eq!(space_val, " ");
         }
     }
 }
