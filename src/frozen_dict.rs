@@ -13,11 +13,6 @@ const EMPTY_VAL_LEN: u16 = u16::MAX;
 const HASH_EMPTY_KEY_LEN: u8 = 0;
 
 #[inline]
-fn read_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-}
-
-#[inline]
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         bytes[offset],
@@ -25,6 +20,16 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
         bytes[offset + 2],
         bytes[offset + 3],
     ])
+}
+
+#[inline(always)]
+fn decode_u16_le(bytes: [u8; 2]) -> u16 {
+    u16::from_le_bytes(bytes)
+}
+
+#[inline(always)]
+fn decode_u32_le(bytes: [u8; 4]) -> u32 {
+    u32::from_le_bytes(bytes)
 }
 
 #[inline]
@@ -193,10 +198,10 @@ pub fn normalize_first_reading(raw: &str) -> String {
 
 #[derive(Clone, Copy)]
 pub struct FrozenCharDict<'a> {
-    cjk: &'a [u8],
-    extra: &'a [u8],
+    cjk: &'a [[u8; 2]],
+    extra: &'a [[u8; 8]],
     extra_mask: usize,
-    readings_idx: &'a [u8],
+    readings_idx: &'a [[u8; 8]],
     arena: &'a str,
 }
 
@@ -206,9 +211,9 @@ impl<'a> FrozenCharDict<'a> {
         if id == EMPTY_CHAR_ID {
             return None;
         }
-        let pos = (id as usize) * 8;
-        let off = read_u32(self.readings_idx, pos) as usize;
-        let len = read_u16(self.readings_idx, pos + 4) as usize;
+        let entry = self.readings_idx[id as usize];
+        let off = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]) as usize;
+        let len = decode_u16_le([entry[4], entry[5]]) as usize;
         Some(&self.arena[off..off + len])
     }
 
@@ -217,19 +222,17 @@ impl<'a> FrozenCharDict<'a> {
         let code = ch as u32;
         if (CJK_START..=CJK_END).contains(&code) {
             let slot = (code - CJK_START) as usize;
-            let id = read_u16(self.cjk, slot * 2);
-            return self.reading_by_id(id);
+            return self.reading_by_id(decode_u16_le(self.cjk[slot]));
         }
         if self.extra.is_empty() {
             return None;
         }
         let mut slot = (hash_u32(code) as usize) & self.extra_mask;
         loop {
-            let pos = slot * 8;
-            let key = read_u32(self.extra, pos);
+            let entry = self.extra[slot];
+            let key = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]);
             if key == code {
-                let id = read_u16(self.extra, pos + 4);
-                return self.reading_by_id(id);
+                return self.reading_by_id(decode_u16_le([entry[4], entry[5]]));
             }
             if key == EMPTY_CP {
                 return None;
@@ -240,75 +243,127 @@ impl<'a> FrozenCharDict<'a> {
 
     #[inline]
     pub fn contains_char(&self, ch: char) -> bool {
-        self.get(ch).is_some()
+        let code = ch as u32;
+        if (CJK_START..=CJK_END).contains(&code) {
+            let slot = (code - CJK_START) as usize;
+            return decode_u16_le(self.cjk[slot]) != EMPTY_CHAR_ID;
+        }
+        if self.extra.is_empty() {
+            return false;
+        }
+        let mut slot = (hash_u32(code) as usize) & self.extra_mask;
+        loop {
+            let entry = self.extra[slot];
+            let key = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]);
+            if key == code {
+                return decode_u16_le([entry[4], entry[5]]) != EMPTY_CHAR_ID;
+            }
+            if key == EMPTY_CP {
+                return false;
+            }
+            slot = (slot + 1) & self.extra_mask;
+        }
     }
 
     pub fn byte_size(&self) -> usize {
-        self.cjk.len() + self.extra.len() + self.readings_idx.len() + self.arena.len()
+        self.cjk.len() * 2 + self.extra.len() * 8 + self.readings_idx.len() * 8 + self.arena.len()
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct FrozenWordTrie<'a> {
-    cjk_roots: &'a [u8],
-    nodes: &'a [u8],
-    edges: &'a [u8],
+    cjk_roots: &'a [[u8; 4]],
+    nodes: &'a [[u8; 12]],
+    edges: &'a [[u8; 8]],
     arena: &'a str,
 }
 
 impl<'a> FrozenWordTrie<'a> {
-    #[inline]
-    fn node_value(&self, node_idx: u32) -> Option<&'a str> {
-        let pos = (node_idx as usize) * 12;
-        let val_len = read_u16(self.nodes, pos + 8);
-        if val_len == EMPTY_VAL_LEN {
-            return None;
-        }
-        let val_off = read_u32(self.nodes, pos) as usize;
-        Some(&self.arena[val_off..val_off + val_len as usize])
-    }
-
-    #[inline]
-    fn find_child(&self, node_idx: u32, ch: char) -> Option<u32> {
+    #[inline(always)]
+    fn find_root_child(&self, ch: char) -> Option<u32> {
         let code = ch as u32;
-        if node_idx == 0 && (CJK_START..=CJK_END).contains(&code) {
-            let child = read_u32(self.cjk_roots, ((code - CJK_START) as usize) * 4);
+        if (CJK_START..=CJK_END).contains(&code) {
+            let child = decode_u32_le(self.cjk_roots[(code - CJK_START) as usize]);
             return (child != EMPTY_NODE).then_some(child);
         }
-        let pos = (node_idx as usize) * 12;
-        let child_start = read_u32(self.nodes, pos + 4) as usize;
-        let child_len = read_u16(self.nodes, pos + 10) as usize;
+        let root = self.nodes[0];
+        let child_start = decode_u32_le([root[4], root[5], root[6], root[7]]) as usize;
+        let child_len = decode_u16_le([root[10], root[11]]) as usize;
+        self.search_edges(child_start, child_len, code)
+    }
+
+    #[inline(always)]
+    fn search_edges(&self, child_start: usize, child_len: usize, code: u32) -> Option<u32> {
         if child_len == 0 {
             return None;
         }
-        if child_len <= 8 {
-            for i in 0..child_len {
-                let edge_pos = (child_start + i) * 8;
-                let edge_ch = read_u32(self.edges, edge_pos);
-                if edge_ch == code {
-                    return Some(read_u32(self.edges, edge_pos + 4));
-                }
-                if edge_ch > code {
-                    return None;
+        let slice = &self.edges[child_start..child_start + child_len];
+        if slice.len() <= 8 {
+            for edge in slice {
+                let edge_ch = decode_u32_le([edge[0], edge[1], edge[2], edge[3]]);
+                if edge_ch >= code {
+                    return (edge_ch == code)
+                        .then(|| decode_u32_le([edge[4], edge[5], edge[6], edge[7]]));
                 }
             }
             return None;
         }
-        let mut lo = 0usize;
-        let mut hi = child_len;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let edge_pos = (child_start + mid) * 8;
-            let edge_ch = read_u32(self.edges, edge_pos);
-            if edge_ch < code {
-                lo = mid + 1;
-            } else if edge_ch > code {
-                hi = mid;
-            } else {
-                return Some(read_u32(self.edges, edge_pos + 4));
+        slice
+            .binary_search_by_key(&code, |edge| {
+                decode_u32_le([edge[0], edge[1], edge[2], edge[3]])
+            })
+            .ok()
+            .map(|idx| {
+                let edge = slice[idx];
+                decode_u32_le([edge[4], edge[5], edge[6], edge[7]])
+            })
+    }
+
+    #[inline]
+    pub fn longest_match_slice<T, F>(&self, items: &[T], mut extract: F) -> Option<(usize, &'a str)>
+    where
+        F: FnMut(&T) -> Option<char>,
+    {
+        let first_item = items.first()?;
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let first_ch = extract(first_item)?;
+        let mut node_idx = self.find_root_child(first_ch)?;
+        let mut node = self.nodes[node_idx as usize];
+        let mut best: Option<(usize, &'a str)> = None;
+
+        let val_len = decode_u16_le([node[8], node[9]]);
+        if val_len != EMPTY_VAL_LEN {
+            let val_off = decode_u32_le([node[0], node[1], node[2], node[3]]) as usize;
+            best = Some((1, &self.arena[val_off..val_off + val_len as usize]));
+        }
+        let mut child_len = decode_u16_le([node[10], node[11]]) as usize;
+        if child_len == 0 {
+            return best;
+        }
+
+        for (idx, item) in items.iter().enumerate().skip(1) {
+            let Some(ch) = extract(item) else {
+                break;
+            };
+            let child_start = decode_u32_le([node[4], node[5], node[6], node[7]]) as usize;
+            let Some(next_idx) = self.search_edges(child_start, child_len, ch as u32) else {
+                break;
+            };
+            node_idx = next_idx;
+            node = self.nodes[node_idx as usize];
+            let val_len = decode_u16_le([node[8], node[9]]);
+            if val_len != EMPTY_VAL_LEN {
+                let val_off = decode_u32_le([node[0], node[1], node[2], node[3]]) as usize;
+                best = Some((idx + 1, &self.arena[val_off..val_off + val_len as usize]));
+            }
+            child_len = decode_u16_le([node[10], node[11]]) as usize;
+            if child_len == 0 {
+                break;
             }
         }
-        None
+        best
     }
 
     #[inline]
@@ -316,28 +371,49 @@ impl<'a> FrozenWordTrie<'a> {
     where
         F: FnMut(usize) -> Option<char>,
     {
-        if self.nodes.is_empty() {
+        if max_len == 0 || self.nodes.is_empty() {
             return None;
         }
-        let mut node_idx = 0u32;
+        let first_ch = char_at(0)?;
+        let mut node_idx = self.find_root_child(first_ch)?;
+        let mut node = self.nodes[node_idx as usize];
         let mut best: Option<(usize, &'a str)> = None;
-        for offset in 0..max_len {
+
+        let val_len = decode_u16_le([node[8], node[9]]);
+        if val_len != EMPTY_VAL_LEN {
+            let val_off = decode_u32_le([node[0], node[1], node[2], node[3]]) as usize;
+            best = Some((1, &self.arena[val_off..val_off + val_len as usize]));
+        }
+        let mut child_len = decode_u16_le([node[10], node[11]]) as usize;
+        if child_len == 0 {
+            return best;
+        }
+
+        for offset in 1..max_len {
             let Some(ch) = char_at(offset) else {
                 break;
             };
-            let Some(child_idx) = self.find_child(node_idx, ch) else {
+            let child_start = decode_u32_le([node[4], node[5], node[6], node[7]]) as usize;
+            let Some(next_idx) = self.search_edges(child_start, child_len, ch as u32) else {
                 break;
             };
-            node_idx = child_idx;
-            if let Some(reading) = self.node_value(node_idx) {
-                best = Some((offset + 1, reading));
+            node_idx = next_idx;
+            node = self.nodes[node_idx as usize];
+            let val_len = decode_u16_le([node[8], node[9]]);
+            if val_len != EMPTY_VAL_LEN {
+                let val_off = decode_u32_le([node[0], node[1], node[2], node[3]]) as usize;
+                best = Some((offset + 1, &self.arena[val_off..val_off + val_len as usize]));
+            }
+            child_len = decode_u16_le([node[10], node[11]]) as usize;
+            if child_len == 0 {
+                break;
             }
         }
         best
     }
 
     pub fn byte_size(&self) -> usize {
-        self.cjk_roots.len() + self.nodes.len() + self.edges.len() + self.arena.len()
+        self.cjk_roots.len() * 4 + self.nodes.len() * 12 + self.edges.len() * 8 + self.arena.len()
     }
 }
 
@@ -375,17 +451,36 @@ impl<'a> FrozenBundle<'a> {
             std::str::from_utf8(&bytes[word_arena_off..word_arena_off + word_arena_len])
                 .expect("frozen word arena UTF-8");
 
+        let (char_cjk, rem) = bytes[char_cjk_off..char_cjk_off + CJK_LEN * 2].as_chunks::<2>();
+        debug_assert!(rem.is_empty());
+        let (char_extra, rem) =
+            bytes[char_extra_off..char_extra_off + char_extra_slots * 8].as_chunks::<8>();
+        debug_assert!(rem.is_empty());
+        let (char_idx, rem) =
+            bytes[char_idx_off..char_idx_off + char_idx_count * 8].as_chunks::<8>();
+        debug_assert!(rem.is_empty());
+
+        let (word_roots, rem) =
+            bytes[word_roots_off..word_roots_off + CJK_LEN * 4].as_chunks::<4>();
+        debug_assert!(rem.is_empty());
+        let (word_nodes, rem) =
+            bytes[word_nodes_off..word_nodes_off + word_nodes_count * 12].as_chunks::<12>();
+        debug_assert!(rem.is_empty());
+        let (word_edges, rem) =
+            bytes[word_edges_off..word_edges_off + word_edges_count * 8].as_chunks::<8>();
+        debug_assert!(rem.is_empty());
+
         let chars = FrozenCharDict {
-            cjk: &bytes[char_cjk_off..char_cjk_off + CJK_LEN * 2],
-            extra: &bytes[char_extra_off..char_extra_off + char_extra_slots * 8],
+            cjk: char_cjk,
+            extra: char_extra,
             extra_mask: char_extra_slots.saturating_sub(1),
-            readings_idx: &bytes[char_idx_off..char_idx_off + char_idx_count * 8],
+            readings_idx: char_idx,
             arena: char_arena,
         };
         let words = FrozenWordTrie {
-            cjk_roots: &bytes[word_roots_off..word_roots_off + CJK_LEN * 4],
-            nodes: &bytes[word_nodes_off..word_nodes_off + word_nodes_count * 12],
-            edges: &bytes[word_edges_off..word_edges_off + word_edges_count * 8],
+            cjk_roots: word_roots,
+            nodes: word_nodes,
+            edges: word_edges,
             arena: word_arena,
         };
         Self { chars, words }
@@ -400,9 +495,9 @@ impl<'a> FrozenBundle<'a> {
 /// for evaluating frozen hash structures vs frozen/live trie lookups.
 #[derive(Clone, Copy)]
 pub struct FrozenWordHash<'a> {
-    cjk_masks: &'a [u8],
-    extra_masks: &'a [u8],
-    slots: &'a [u8],
+    cjk_masks: &'a [[u8; 4]],
+    extra_masks: &'a [[u8; 8]],
+    slots: &'a [[u8; 12]],
     slot_mask: usize,
     key_arena: &'a [u8],
     val_arena: &'a str,
@@ -430,10 +525,18 @@ impl<'a> FrozenWordHash<'a> {
         let val_arena = std::str::from_utf8(&bytes[val_arena_off..val_arena_off + val_arena_len])
             .expect("frozen word hash value arena UTF-8");
 
+        let (cjk_masks, rem) = bytes[cjk_masks_off..cjk_masks_off + CJK_LEN * 4].as_chunks::<4>();
+        debug_assert!(rem.is_empty());
+        let (extra_masks, rem) =
+            bytes[extra_masks_off..extra_masks_off + extra_masks_count * 8].as_chunks::<8>();
+        debug_assert!(rem.is_empty());
+        let (slots, rem) = bytes[slots_off..slots_off + slots_count * 12].as_chunks::<12>();
+        debug_assert!(rem.is_empty());
+
         Self {
-            cjk_masks: &bytes[cjk_masks_off..cjk_masks_off + CJK_LEN * 4],
-            extra_masks: &bytes[extra_masks_off..extra_masks_off + extra_masks_count * 8],
-            slots: &bytes[slots_off..slots_off + slots_count * 12],
+            cjk_masks,
+            extra_masks,
+            slots,
             slot_mask: slots_count.saturating_sub(1),
             key_arena: &bytes[key_arena_off..key_arena_off + key_arena_len],
             val_arena,
@@ -444,24 +547,16 @@ impl<'a> FrozenWordHash<'a> {
     fn first_char_len_mask(&self, ch: char) -> u32 {
         let code = ch as u32;
         if (CJK_START..=CJK_END).contains(&code) {
-            return read_u32(self.cjk_masks, ((code - CJK_START) as usize) * 4);
+            return decode_u32_le(self.cjk_masks[(code - CJK_START) as usize]);
         }
-        let count = self.extra_masks.len() / 8;
-        let mut lo = 0usize;
-        let mut hi = count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let pos = mid * 8;
-            let key = read_u32(self.extra_masks, pos);
-            if key < code {
-                lo = mid + 1;
-            } else if key > code {
-                hi = mid;
-            } else {
-                return read_u32(self.extra_masks, pos + 4);
-            }
-        }
-        0
+        self.extra_masks
+            .binary_search_by_key(&code, |entry| {
+                decode_u32_le([entry[0], entry[1], entry[2], entry[3]])
+            })
+            .map_or(0, |idx| {
+                let entry = self.extra_masks[idx];
+                decode_u32_le([entry[4], entry[5], entry[6], entry[7]])
+            })
     }
 
     #[inline]
@@ -473,16 +568,16 @@ impl<'a> FrozenWordHash<'a> {
         let tag = (hash >> 48) as u16;
         let mut slot = (hash as usize) & self.slot_mask;
         loop {
-            let pos = slot * 12;
-            let key_len = self.slots[pos + 8];
+            let entry = self.slots[slot];
+            let key_len = entry[8];
             if key_len == HASH_EMPTY_KEY_LEN {
                 return None;
             }
-            if key_len as usize == key.len() && read_u16(self.slots, pos + 10) == tag {
-                let key_off = read_u32(self.slots, pos) as usize;
+            if key_len as usize == key.len() && decode_u16_le([entry[10], entry[11]]) == tag {
+                let key_off = decode_u32_le([entry[0], entry[1], entry[2], entry[3]]) as usize;
                 if &self.key_arena[key_off..key_off + key.len()] == key {
-                    let val_off = read_u32(self.slots, pos + 4) as usize;
-                    let val_len = self.slots[pos + 9] as usize;
+                    let val_off = decode_u32_le([entry[4], entry[5], entry[6], entry[7]]) as usize;
+                    let val_len = entry[9] as usize;
                     return Some(&self.val_arena[val_off..val_off + val_len]);
                 }
             }
@@ -492,6 +587,58 @@ impl<'a> FrozenWordHash<'a> {
 
     /// Longest prefix match probing only char lengths marked in `first_char_len_mask`,
     /// from longest available length down to shortest.
+    #[inline]
+    pub fn longest_match_slice<T, F>(&self, items: &[T], mut extract: F) -> Option<(usize, &'a str)>
+    where
+        F: FnMut(&T) -> Option<char>,
+    {
+        let first_item = items.first()?;
+        let first = extract(first_item)?;
+        let mask = self.first_char_len_mask(first);
+        if mask == 0 {
+            return None;
+        }
+
+        let max_candidate_len = (32 - mask.leading_zeros()) as usize;
+        let limit = items.len().min(max_candidate_len);
+        let mut utf8_buf = [0u8; 128];
+        let mut char_ends = [0usize; 32];
+        let first_len = first.len_utf8();
+        first.encode_utf8(&mut utf8_buf);
+        char_ends[0] = first_len;
+        let mut byte_len = first_len;
+        let mut avail = 1usize;
+
+        for item in items[1..limit].iter() {
+            let Some(ch) = extract(item) else {
+                break;
+            };
+            let encoded_len = ch.len_utf8();
+            if byte_len + encoded_len > utf8_buf.len() || avail >= char_ends.len() {
+                break;
+            }
+            ch.encode_utf8(&mut utf8_buf[byte_len..]);
+            byte_len += encoded_len;
+            char_ends[avail] = byte_len;
+            avail += 1;
+        }
+
+        let mut active_mask = if avail >= 32 {
+            mask
+        } else {
+            mask & ((1u32 << avail) - 1)
+        };
+        while active_mask != 0 {
+            let len = (32 - active_mask.leading_zeros()) as usize;
+            active_mask &= !(1u32 << (len - 1));
+            let slice = &utf8_buf[..char_ends[len - 1]];
+            if let Some(reading) = self.get(slice) {
+                return Some((len, reading));
+            }
+        }
+        None
+    }
+
     #[inline]
     pub fn longest_match_chars<F>(&self, max_len: usize, mut char_at: F) -> Option<(usize, &'a str)>
     where
@@ -544,9 +691,9 @@ impl<'a> FrozenWordHash<'a> {
     }
 
     pub fn byte_size(&self) -> usize {
-        self.cjk_masks.len()
-            + self.extra_masks.len()
-            + self.slots.len()
+        self.cjk_masks.len() * 4
+            + self.extra_masks.len() * 8
+            + self.slots.len() * 12
             + self.key_arena.len()
             + self.val_arena.len()
     }
@@ -823,65 +970,6 @@ pub fn build_frozen_bundle_bytes(mapping_csv: &str, words_csv: &str) -> Vec<u8> 
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sha256_matches_fips_vectors() {
-        assert_eq!(
-            sha256_hex(&[b""]),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(&[b"abc"]),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(&[b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"]),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-        assert_eq!(
-            sha256_hex(&[b"ab", b"c"]),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn frozen_bundle_and_hash_match_roundtrip() {
-        let mapping = "〇,|ling|yuan|\n葛,|ge|\n优,|you|\n𰻞,|bian|\n";
-        let words = "葛,singleton\n葛优,ge you\n葛优躺,ge you tang\n𰻞优,bian you\n";
-
-        let bundle_bytes = build_frozen_bundle_bytes(mapping, words);
-        let bundle = FrozenBundle::from_bytes(&bundle_bytes);
-        assert_eq!(bundle.chars.get('〇'), Some("ling"));
-        assert_eq!(bundle.chars.get('葛'), Some("ge"));
-        assert_eq!(bundle.chars.get('𰻞'), Some("bian"));
-        assert_eq!(bundle.chars.get(' '), Some(""));
-        assert_eq!(bundle.chars.get('未'), None);
-
-        let hash_bytes = build_frozen_word_hash_bytes(words);
-        let word_hash = FrozenWordHash::from_bytes(&hash_bytes);
-
-        for probe in ["葛优躺着", "葛优啊", "葛啊", "𰻞优", "未知"] {
-            let chars: Vec<char> = probe.chars().collect();
-            let trie_match = bundle
-                .words
-                .longest_match_chars(chars.len(), |idx| chars.get(idx).copied());
-            let hash_match =
-                word_hash.longest_match_chars(chars.len(), |idx| chars.get(idx).copied());
-            assert_eq!(trie_match, hash_match, "probe={probe}");
-        }
-        let probe: Vec<char> = "葛优躺着".chars().collect();
-        assert_eq!(
-            bundle
-                .words
-                .longest_match_chars(probe.len(), |idx| probe.get(idx).copied()),
-            Some((3, "ge you tang"))
-        );
-    }
-}
-
 pub fn build_frozen_word_hash_bytes(words_csv: &str) -> Vec<u8> {
     let word_rows = parse_csv_pairs(words_csv);
 
@@ -1028,4 +1116,77 @@ pub fn build_frozen_word_hash_bytes(words_csv: &str) -> Vec<u8> {
         out[pos..pos + 4].copy_from_slice(&val.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_fips_vectors() {
+        assert_eq!(
+            sha256_hex(&[b""]),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(&[b"abc"]),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(&[b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"]),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(&[b"ab", b"c"]),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn frozen_bundle_and_hash_match_roundtrip() {
+        let mapping = "〇,|ling|yuan|\n葛,|ge|\n优,|you|\n𰻞,|bian|\n";
+        let words = "葛,singleton\n葛优,ge you\n葛优躺,ge you tang\n𰻞优,bian you\n";
+
+        let bundle_bytes = build_frozen_bundle_bytes(mapping, words);
+        let bundle = FrozenBundle::from_bytes(&bundle_bytes);
+        assert_eq!(bundle.chars.get('〇'), Some("ling"));
+        assert_eq!(bundle.chars.get('葛'), Some("ge"));
+        assert_eq!(bundle.chars.get('𰻞'), Some("bian"));
+        assert_eq!(bundle.chars.get(' '), Some(""));
+        assert_eq!(bundle.chars.get('未'), None);
+        assert!(bundle.chars.contains_char('〇'));
+        assert!(bundle.chars.contains_char('葛'));
+        assert!(!bundle.chars.contains_char('未'));
+
+        let mut unaligned = vec![0u8; 1 + bundle_bytes.len()];
+        unaligned[1..].copy_from_slice(&bundle_bytes);
+        let unaligned_bundle = FrozenBundle::from_bytes(&unaligned[1..]);
+        assert_eq!(unaligned_bundle.chars.get('葛'), Some("ge"));
+
+        let hash_bytes = build_frozen_word_hash_bytes(words);
+        let word_hash = FrozenWordHash::from_bytes(&hash_bytes);
+
+        for probe in ["葛优躺着", "葛优啊", "葛啊", "𰻞优", "未知"] {
+            let chars: Vec<char> = probe.chars().collect();
+            let trie_match = bundle
+                .words
+                .longest_match_chars(chars.len(), |idx| chars.get(idx).copied());
+            let hash_match =
+                word_hash.longest_match_chars(chars.len(), |idx| chars.get(idx).copied());
+            assert_eq!(trie_match, hash_match, "probe={probe}");
+            assert_eq!(
+                bundle.words.longest_match_slice(&chars, |&c| Some(c)),
+                trie_match
+            );
+            assert_eq!(
+                word_hash.longest_match_slice(&chars, |&c| Some(c)),
+                hash_match
+            );
+        }
+        let probe: Vec<char> = "葛优躺着".chars().collect();
+        assert_eq!(
+            bundle.words.longest_match_slice(&probe, |&c| Some(c)),
+            Some((3, "ge you tang"))
+        );
+    }
 }

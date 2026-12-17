@@ -53,7 +53,9 @@ SELECT * FROM public.pinyin_upgrade_dictionary('merge');
 - `pinyin_word_romanize(tokenizer_input anyelement [, suffix text]) -> text`: accepts `text[]` or `pdb` tokenizer outputs (such as `name::pdb.icu`).
 - `pinyin_word_romanize_batch(origins text[] [, suffix text]) -> text[]`: converts a batch of documents in one call while preserving `NULL` elements.
 
-### 2. English Normalization & Stemming
+### 2. English Normalization & Stemming (For Standalone PostgreSQL)
+
+> When using `pg_search`, configure `pg_search`'s native `title::pdb.icu('stemmer=english', 'ascii_folding=true')` on the **original text column** and keep `pinyin::pdb.whitespace` on the pinyin column (`pg_pinyin`'s query helpers emit raw `pdb.term` / `pdb.phrase_array` / `pdb.regex_phrase` queries that bypass column tokenizers). The helpers below are intended for **standalone PostgreSQL without `pg_search`** (e.g., `to_tsvector('simple', ...)`, B-tree, or `pg_trgm`, avoiding `to_tsvector('english', ...)` stopword removal on pinyin syllables such as `a`, `an`, `he`, `me`, `she`).
 
 - `pinyin_english_stem(word text) -> text`: Porter2/Snowball English stemmer with possessive (`'s` / `’s`) and diacritic folding.
 - `pinyin_english_normalize(value text, stem bool DEFAULT true) -> text`: folds diacritics, fullwidth Latin/digits, ligatures, possessives, and optionally stems English tokens.
@@ -104,7 +106,12 @@ CREATE TABLE items (
 );
 
 CREATE INDEX items_bm25_idx ON items
-USING paradedb (id, (pinyin::pdb.whitespace), (initials::pdb.whitespace));
+USING paradedb (
+  id,
+  (title::pdb.icu('stemmer=english', 'ascii_folding=true')),
+  (pinyin::pdb.whitespace),
+  (initials::pdb.whitespace)
+);
 
 INSERT INTO items (title) VALUES
   ('中国银行北京分行'),

@@ -374,23 +374,29 @@ impl WordTrie {
         builder.build()
     }
 
-    #[inline]
-    fn find_child(&self, node_idx: u32, ch: char) -> Option<u32> {
-        if node_idx == 0 && !self.cjk_roots.is_empty() {
+    #[inline(always)]
+    fn find_root_child(&self, ch: char) -> Option<u32> {
+        if !self.cjk_roots.is_empty() {
             let code = ch as u32;
             if (CJK_START..=CJK_END).contains(&code) {
                 let child = self.cjk_roots[(code - CJK_START) as usize];
                 return (child != NO_ENTRY).then_some(child);
             }
         }
-        let node = self.nodes[node_idx as usize];
+        self.search_node_edges(self.nodes[0], ch)
+    }
+
+    #[inline(always)]
+    fn search_node_edges(&self, node: TrieNode, ch: char) -> Option<u32> {
         let start = node.child_start as usize;
         let slice = &self.edges[start..start + node.child_len as usize];
         if slice.len() <= 8 {
-            slice
-                .iter()
-                .find(|edge| edge.ch == ch)
-                .map(|edge| edge.child)
+            for edge in slice {
+                if edge.ch >= ch {
+                    return (edge.ch == ch).then_some(edge.child);
+                }
+            }
+            None
         } else {
             slice
                 .binary_search_by_key(&ch, |edge| edge.ch)
@@ -401,21 +407,36 @@ impl WordTrie {
 
     #[inline]
     fn longest_match<'a>(&'a self, tokens: &[Token<'_>]) -> Option<(usize, &'a str)> {
+        let first_token = tokens.first()?;
         if self.nodes.is_empty() {
             return None;
         }
-        let mut node_idx = 0u32;
+        let Token::Char(first_ch) = *first_token else {
+            return None;
+        };
+        let mut node_idx = self.find_root_child(first_ch)?;
+        let mut node = self.nodes[node_idx as usize];
         let mut best: Option<(usize, &'a str)> = None;
-        for (offset, token) in tokens.iter().enumerate() {
+        if let Some(reading) = node.value.slice(&self.values) {
+            best = Some((1, reading));
+        }
+        if node.child_len == 0 {
+            return best;
+        }
+        for (offset, token) in tokens.iter().enumerate().skip(1) {
             let Token::Char(ch) = *token else {
                 break;
             };
-            let Some(child_idx) = self.find_child(node_idx, ch) else {
+            let Some(child_idx) = self.search_node_edges(node, ch) else {
                 break;
             };
             node_idx = child_idx;
-            if let Some(reading) = self.nodes[node_idx as usize].value.slice(&self.values) {
+            node = self.nodes[node_idx as usize];
+            if let Some(reading) = node.value.slice(&self.values) {
                 best = Some((offset + 1, reading));
+            }
+            if node.child_len == 0 {
+                break;
             }
         }
         best
@@ -465,19 +486,94 @@ impl<'a> WordLookup<'a> {
     fn longest_match(&self, tokens: &[Token<'_>]) -> Option<(usize, &'a str)> {
         match *self {
             Self::Live(trie) => trie.longest_match(tokens),
-            Self::FrozenTrie(trie) => {
-                trie.longest_match_chars(tokens.len(), |idx| match tokens[idx] {
-                    Token::Char(ch) => Some(ch),
-                    Token::Ascii(_) | Token::Latin(_) => None,
-                })
-            }
-            Self::FrozenHash(hash) => {
-                hash.longest_match_chars(tokens.len(), |idx| match tokens[idx] {
-                    Token::Char(ch) => Some(ch),
-                    Token::Ascii(_) | Token::Latin(_) => None,
-                })
-            }
+            Self::FrozenTrie(trie) => trie.longest_match_slice(tokens, |token| match *token {
+                Token::Char(ch) => Some(ch),
+                Token::Ascii(_) | Token::Latin(_) => None,
+            }),
+            Self::FrozenHash(hash) => hash.longest_match_slice(tokens, |token| match *token {
+                Token::Char(ch) => Some(ch),
+                Token::Ascii(_) | Token::Latin(_) => None,
+            }),
         }
+    }
+}
+
+trait CharAccess<'a>: Copy {
+    fn get_reading(self, ch: char) -> Option<&'a str>;
+    fn has_char(self, ch: char) -> bool;
+}
+
+impl<'a> CharAccess<'a> for &'a CharDictionary {
+    #[inline(always)]
+    fn get_reading(self, ch: char) -> Option<&'a str> {
+        self.get(ch)
+    }
+
+    #[inline(always)]
+    fn has_char(self, ch: char) -> bool {
+        self.contains_char(ch)
+    }
+}
+
+impl<'a> CharAccess<'a> for FrozenCharDict<'a> {
+    #[inline(always)]
+    fn get_reading(self, ch: char) -> Option<&'a str> {
+        self.get(ch)
+    }
+
+    #[inline(always)]
+    fn has_char(self, ch: char) -> bool {
+        self.contains_char(ch)
+    }
+}
+
+impl<'a> CharAccess<'a> for CharLookup<'a> {
+    #[inline(always)]
+    fn get_reading(self, ch: char) -> Option<&'a str> {
+        self.get(ch)
+    }
+
+    #[inline(always)]
+    fn has_char(self, ch: char) -> bool {
+        self.contains_char(ch)
+    }
+}
+
+trait WordAccess<'a>: Copy {
+    fn longest_match_tokens(self, tokens: &[Token<'_>]) -> Option<(usize, &'a str)>;
+}
+
+impl<'a> WordAccess<'a> for &'a WordTrie {
+    #[inline(always)]
+    fn longest_match_tokens(self, tokens: &[Token<'_>]) -> Option<(usize, &'a str)> {
+        self.longest_match(tokens)
+    }
+}
+
+impl<'a> WordAccess<'a> for FrozenWordTrie<'a> {
+    #[inline(always)]
+    fn longest_match_tokens(self, tokens: &[Token<'_>]) -> Option<(usize, &'a str)> {
+        self.longest_match_slice(tokens, |token| match *token {
+            Token::Char(ch) => Some(ch),
+            Token::Ascii(_) | Token::Latin(_) => None,
+        })
+    }
+}
+
+impl<'a> WordAccess<'a> for FrozenWordHash<'a> {
+    #[inline(always)]
+    fn longest_match_tokens(self, tokens: &[Token<'_>]) -> Option<(usize, &'a str)> {
+        self.longest_match_slice(tokens, |token| match *token {
+            Token::Char(ch) => Some(ch),
+            Token::Ascii(_) | Token::Latin(_) => None,
+        })
+    }
+}
+
+impl<'a> WordAccess<'a> for WordLookup<'a> {
+    #[inline(always)]
+    fn longest_match_tokens(self, tokens: &[Token<'_>]) -> Option<(usize, &'a str)> {
+        self.longest_match(tokens)
     }
 }
 
@@ -495,17 +591,23 @@ fn han(ch: char) -> bool {
 }
 
 #[inline]
-fn get_char<'a>(
-    base: CharLookup<'a>,
+fn get_char<'a, C: CharAccess<'a>>(
+    base: C,
     overlay: Option<&'a CharDictionary>,
     ch: char,
 ) -> Option<&'a str> {
-    overlay.and_then(|ov| ov.get(ch)).or_else(|| base.get(ch))
+    overlay
+        .and_then(|ov| ov.get(ch))
+        .or_else(|| base.get_reading(ch))
 }
 
 #[inline]
-fn contains_char(base: CharLookup<'_>, overlay: Option<&CharDictionary>, ch: char) -> bool {
-    overlay.is_some_and(|ov| ov.contains_char(ch)) || base.contains_char(ch)
+fn contains_char<'a, C: CharAccess<'a>>(
+    base: C,
+    overlay: Option<&CharDictionary>,
+    ch: char,
+) -> bool {
+    overlay.is_some_and(|ov| ov.contains_char(ch)) || base.has_char(ch)
 }
 
 #[inline]
@@ -544,9 +646,9 @@ fn push_ascii_lower_token(out: &mut String, token: &str) {
     }
 }
 
-fn tokenize_into<'a>(
+fn tokenize_into<'a, 'd, C: CharAccess<'d>>(
     value: &'a str,
-    base_chars: CharLookup<'_>,
+    base_chars: C,
     overlay_chars: Option<&CharDictionary>,
     out: &mut Vec<Token<'a>>,
 ) {
@@ -575,9 +677,9 @@ fn tokenize_into<'a>(
     }
 }
 
-fn tokenize_english_into<'a>(
+fn tokenize_english_into<'a, 'd, C: CharAccess<'d>>(
     value: &'a str,
-    base_chars: CharLookup<'_>,
+    base_chars: C,
     overlay_chars: Option<&CharDictionary>,
     out: &mut Vec<Token<'a>>,
 ) {
@@ -586,7 +688,9 @@ fn tokenize_english_into<'a>(
         if english::is_latin_or_alnum_char(ch) {
             let mut end = start + ch.len_utf8();
             while let Some(&(next_idx, next_ch)) = chars.peek() {
-                if english::is_latin_or_alnum_char(next_ch) {
+                if english::is_latin_or_alnum_char(next_ch)
+                    || english::is_combining_diacritic(next_ch)
+                {
                     end = next_idx + next_ch.len_utf8();
                     chars.next();
                 } else if english::is_apostrophe(next_ch) {
@@ -636,11 +740,11 @@ fn push_reading_initials(out: &mut String, reading: &str) {
     }
 }
 
-pub(crate) fn romanize_tokens_with_lookup(
+fn romanize_tokens_generic<'d, C: CharAccess<'d>, W: WordAccess<'d>>(
     tokens: &[Token<'_>],
-    base_chars: CharLookup<'_>,
-    overlay_chars: Option<&CharDictionary>,
-    base_words: WordLookup<'_>,
+    base_chars: C,
+    overlay_chars: Option<&'d CharDictionary>,
+    base_words: W,
     overlay_words: Option<&WordTrie>,
 ) -> String {
     let mut out = String::with_capacity(tokens.len().saturating_mul(5));
@@ -657,7 +761,7 @@ pub(crate) fn romanize_tokens_with_lookup(
                 start += 1;
             }
             Token::Char(ch) => {
-                let mut best = base_words.longest_match(&tokens[start..]);
+                let mut best = base_words.longest_match_tokens(&tokens[start..]);
                 if let Some(ov) = overlay_words
                     && let Some(ov_match) = ov.longest_match(&tokens[start..])
                     && best.is_none_or(|(base_len, _)| ov_match.0 >= base_len)
@@ -679,6 +783,27 @@ pub(crate) fn romanize_tokens_with_lookup(
     out
 }
 
+fn romanize_with_generic_scratch<'a, 'd, C: CharAccess<'d>, W: WordAccess<'d>>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: C,
+    overlay_chars: Option<&'d CharDictionary>,
+    base_words: W,
+    overlay_words: Option<&WordTrie>,
+    scratch: &mut Vec<Token<'a>>,
+) -> String {
+    scratch.clear();
+    for input in inputs {
+        tokenize_into(input, base_chars, overlay_chars, scratch);
+    }
+    romanize_tokens_generic(
+        scratch,
+        base_chars,
+        overlay_chars,
+        base_words,
+        overlay_words,
+    )
+}
+
 pub(crate) fn romanize_with_lookup_scratch<'a>(
     inputs: impl IntoIterator<Item = &'a str>,
     base_chars: CharLookup<'_>,
@@ -687,17 +812,25 @@ pub(crate) fn romanize_with_lookup_scratch<'a>(
     overlay_words: Option<&WordTrie>,
     scratch: &mut Vec<Token<'a>>,
 ) -> String {
-    scratch.clear();
-    for input in inputs {
-        tokenize_into(input, base_chars, overlay_chars, scratch);
+    match (base_chars, base_words) {
+        (CharLookup::Frozen(c), WordLookup::FrozenTrie(w)) => {
+            romanize_with_generic_scratch(inputs, c, overlay_chars, w, overlay_words, scratch)
+        }
+        (CharLookup::Live(c), WordLookup::Live(w)) => {
+            romanize_with_generic_scratch(inputs, c, overlay_chars, w, overlay_words, scratch)
+        }
+        (CharLookup::Frozen(c), WordLookup::FrozenHash(w)) => {
+            romanize_with_generic_scratch(inputs, c, overlay_chars, w, overlay_words, scratch)
+        }
+        _ => romanize_with_generic_scratch(
+            inputs,
+            base_chars,
+            overlay_chars,
+            base_words,
+            overlay_words,
+            scratch,
+        ),
     }
-    romanize_tokens_with_lookup(
-        scratch,
-        base_chars,
-        overlay_chars,
-        base_words,
-        overlay_words,
-    )
 }
 
 pub fn romanize_with_lookup<'a>(
@@ -718,11 +851,11 @@ pub fn romanize_with_lookup<'a>(
     )
 }
 
-pub(crate) fn romanize_english_with_lookup_scratch<'a>(
+fn romanize_english_generic_scratch<'a, 'd, C: CharAccess<'d>, W: WordAccess<'d>>(
     inputs: impl IntoIterator<Item = &'a str>,
-    base_chars: CharLookup<'_>,
-    overlay_chars: Option<&CharDictionary>,
-    base_words: WordLookup<'_>,
+    base_chars: C,
+    overlay_chars: Option<&'d CharDictionary>,
+    base_words: W,
     overlay_words: Option<&WordTrie>,
     stem: bool,
     scratch: &mut Vec<Token<'a>>,
@@ -745,7 +878,7 @@ pub(crate) fn romanize_english_with_lookup_scratch<'a>(
                 start += 1;
             }
             Token::Char(ch) => {
-                let mut best = base_words.longest_match(&scratch[start..]);
+                let mut best = base_words.longest_match_tokens(&scratch[start..]);
                 if let Some(ov) = overlay_words
                     && let Some(ov_match) = ov.longest_match(&scratch[start..])
                     && best.is_none_or(|(base_len, _)| ov_match.0 >= base_len)
@@ -767,11 +900,51 @@ pub(crate) fn romanize_english_with_lookup_scratch<'a>(
     out
 }
 
-pub(crate) fn romanize_initials_with_lookup_scratch<'a>(
+pub(crate) fn romanize_english_with_lookup_scratch<'a>(
     inputs: impl IntoIterator<Item = &'a str>,
     base_chars: CharLookup<'_>,
     overlay_chars: Option<&CharDictionary>,
     base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+    stem: bool,
+    scratch: &mut Vec<Token<'a>>,
+) -> String {
+    match (base_chars, base_words) {
+        (CharLookup::Frozen(c), WordLookup::FrozenTrie(w)) => romanize_english_generic_scratch(
+            inputs,
+            c,
+            overlay_chars,
+            w,
+            overlay_words,
+            stem,
+            scratch,
+        ),
+        (CharLookup::Live(c), WordLookup::Live(w)) => romanize_english_generic_scratch(
+            inputs,
+            c,
+            overlay_chars,
+            w,
+            overlay_words,
+            stem,
+            scratch,
+        ),
+        _ => romanize_english_generic_scratch(
+            inputs,
+            base_chars,
+            overlay_chars,
+            base_words,
+            overlay_words,
+            stem,
+            scratch,
+        ),
+    }
+}
+
+fn romanize_initials_generic_scratch<'a, 'd, C: CharAccess<'d>, W: WordAccess<'d>>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: C,
+    overlay_chars: Option<&'d CharDictionary>,
+    base_words: W,
     overlay_words: Option<&WordTrie>,
     scratch: &mut Vec<Token<'a>>,
 ) -> String {
@@ -797,7 +970,7 @@ pub(crate) fn romanize_initials_with_lookup_scratch<'a>(
                 start += 1;
             }
             Token::Char(ch) => {
-                let mut best = base_words.longest_match(&scratch[start..]);
+                let mut best = base_words.longest_match_tokens(&scratch[start..]);
                 if let Some(ov) = overlay_words
                     && let Some(ov_match) = ov.longest_match(&scratch[start..])
                     && best.is_none_or(|(base_len, _)| ov_match.0 >= base_len)
@@ -817,6 +990,32 @@ pub(crate) fn romanize_initials_with_lookup_scratch<'a>(
         }
     }
     out
+}
+
+pub(crate) fn romanize_initials_with_lookup_scratch<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+    scratch: &mut Vec<Token<'a>>,
+) -> String {
+    match (base_chars, base_words) {
+        (CharLookup::Frozen(c), WordLookup::FrozenTrie(w)) => {
+            romanize_initials_generic_scratch(inputs, c, overlay_chars, w, overlay_words, scratch)
+        }
+        (CharLookup::Live(c), WordLookup::Live(w)) => {
+            romanize_initials_generic_scratch(inputs, c, overlay_chars, w, overlay_words, scratch)
+        }
+        _ => romanize_initials_generic_scratch(
+            inputs,
+            base_chars,
+            overlay_chars,
+            base_words,
+            overlay_words,
+            scratch,
+        ),
+    }
 }
 
 /// Parse an initials query (ASCII/fullwidth initials or Han text) into positional
@@ -852,7 +1051,7 @@ pub fn initials_query_tokens_with_lookup(
 
     let mut folded = String::new();
     for ch in value.chars() {
-        if han(ch) {
+        if han(ch) || (!ch.is_ascii() && contains_char(base_chars, overlay_chars, ch)) {
             han_buf.push(ch);
             continue;
         }
@@ -878,11 +1077,11 @@ pub fn initials_query_tokens_with_lookup(
 /// - Protects all matched multi-character phrases (`len >= 2`), entities, names,
 ///   negation, scope/direction words, and token position 0.
 /// - Drops only standalone singleton structural/modal particles.
-pub(crate) fn romanize_filtered_with_lookup_scratch<'a>(
+fn romanize_filtered_generic_scratch<'a, 'd, C: CharAccess<'d>, W: WordAccess<'d>>(
     inputs: impl IntoIterator<Item = &'a str>,
-    base_chars: CharLookup<'_>,
-    overlay_chars: Option<&CharDictionary>,
-    base_words: WordLookup<'_>,
+    base_chars: C,
+    overlay_chars: Option<&'d CharDictionary>,
+    base_words: W,
     overlay_words: Option<&WordTrie>,
     scratch: &mut Vec<Token<'a>>,
 ) -> String {
@@ -891,7 +1090,7 @@ pub(crate) fn romanize_filtered_with_lookup_scratch<'a>(
         tokenize_into(input, base_chars, overlay_chars, scratch);
     }
     if scratch.len() <= FILTERED_SHORT_TOKEN_LIMIT {
-        return romanize_tokens_with_lookup(
+        return romanize_tokens_generic(
             scratch,
             base_chars,
             overlay_chars,
@@ -914,7 +1113,7 @@ pub(crate) fn romanize_filtered_with_lookup_scratch<'a>(
                 start += 1;
             }
             Token::Char(ch) => {
-                let mut best = base_words.longest_match(&scratch[start..]);
+                let mut best = base_words.longest_match_tokens(&scratch[start..]);
                 if let Some(ov) = overlay_words
                     && let Some(ov_match) = ov.longest_match(&scratch[start..])
                     && best.is_none_or(|(base_len, _)| ov_match.0 >= base_len)
@@ -939,7 +1138,7 @@ pub(crate) fn romanize_filtered_with_lookup_scratch<'a>(
     }
 
     if out.is_empty() && !scratch.is_empty() {
-        return romanize_tokens_with_lookup(
+        return romanize_tokens_generic(
             scratch,
             base_chars,
             overlay_chars,
@@ -948,6 +1147,32 @@ pub(crate) fn romanize_filtered_with_lookup_scratch<'a>(
         );
     }
     out
+}
+
+pub(crate) fn romanize_filtered_with_lookup_scratch<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    base_chars: CharLookup<'_>,
+    overlay_chars: Option<&CharDictionary>,
+    base_words: WordLookup<'_>,
+    overlay_words: Option<&WordTrie>,
+    scratch: &mut Vec<Token<'a>>,
+) -> String {
+    match (base_chars, base_words) {
+        (CharLookup::Frozen(c), WordLookup::FrozenTrie(w)) => {
+            romanize_filtered_generic_scratch(inputs, c, overlay_chars, w, overlay_words, scratch)
+        }
+        (CharLookup::Live(c), WordLookup::Live(w)) => {
+            romanize_filtered_generic_scratch(inputs, c, overlay_chars, w, overlay_words, scratch)
+        }
+        _ => romanize_filtered_generic_scratch(
+            inputs,
+            base_chars,
+            overlay_chars,
+            base_words,
+            overlay_words,
+            scratch,
+        ),
+    }
 }
 
 pub fn romanize_english_with_lookup<'a>(
@@ -1054,6 +1279,17 @@ pub fn romanize_chars_with_lookup(
     value: &str,
     base_chars: CharLookup<'_>,
     overlay_chars: Option<&CharDictionary>,
+) -> String {
+    match base_chars {
+        CharLookup::Frozen(c) => romanize_chars_generic(value, c, overlay_chars),
+        CharLookup::Live(c) => romanize_chars_generic(value, c, overlay_chars),
+    }
+}
+
+fn romanize_chars_generic<'d, C: CharAccess<'d>>(
+    value: &str,
+    base_chars: C,
+    overlay_chars: Option<&'d CharDictionary>,
 ) -> String {
     let mut out = String::with_capacity(value.len());
     let mut run = None;
@@ -1211,6 +1447,9 @@ mod tests {
             ("解", "|jie|"),
             ("我", "|wo|"),
             ("们", "|men|"),
+            ("二", "|er|"),
+            ("〇", "|ling|"),
+            ("八", "|ba|"),
         ]);
         let words = WordTrie::from_pairs([
             ("中国银行", "zhong guo yin hang"),
@@ -1279,6 +1518,39 @@ mod tests {
                 None,
             ),
             vec!["z", "g", "y", "h"]
+        );
+        assert_eq!(
+            romanize_initials_with_lookup_scratch(
+                ["二〇〇八"],
+                CharLookup::Live(&chars),
+                None,
+                WordLookup::Live(&words),
+                None,
+                &mut scratch,
+            ),
+            "e l l b"
+        );
+        assert_eq!(
+            initials_query_tokens_with_lookup(
+                "二〇〇八",
+                CharLookup::Live(&chars),
+                None,
+                WordLookup::Live(&words),
+                None,
+            ),
+            vec!["e", "l", "l", "b"]
+        );
+        assert_eq!(
+            romanize_english_with_lookup_scratch(
+                ["中国银行 Cafe\u{0301}'s re\u{0301}sume\u{0301}s"],
+                CharLookup::Live(&chars),
+                None,
+                WordLookup::Live(&words),
+                None,
+                true,
+                &mut scratch,
+            ),
+            "zhong guo yin hang cafe resum"
         );
 
         // Conservative entity/POS-protected filtering:
