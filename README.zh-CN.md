@@ -53,7 +53,9 @@ SELECT * FROM public.pinyin_upgrade_dictionary('merge');
 - `pinyin_word_romanize(tokenizer_input anyelement [, suffix text]) -> text`：接受分词数组或 `pdb` tokenizer 输出（如 `name::pdb.icu`）。
 - `pinyin_word_romanize_batch(origins text[] [, suffix text]) -> text[]`：批量转换文档数组，单次调用共享缓存并保留 `NULL` 元素。
 
-### 2. 英文归一化与词干提取
+### 2. 英文归一化与词干提取（主要用于独立 PostgreSQL 场景）
+
+> 使用 `pg_search` 时，无需在拼音列做英文词干提取：直接在**原文列**配置 `pg_search` 原生 `title::pdb.icu('stemmer=english', 'ascii_folding=true')`，拼音列保持 `pinyin::pdb.whitespace` 即可（`pg_pinyin` 的查询 helper 生成原始 `pdb.term` / `pdb.phrase_array` / `pdb.regex_phrase` 查询，会绕过列分词器）。以下函数主要面向**不依赖 `pg_search`** 的原生 `tsvector('simple', ...)` / B-tree / `pg_trgm` 检索（可避免 `to_tsvector('english', ...)` 误删 `a`/`an`/`he`/`me`/`she` 等与拼音音节冲突的英文停用词）。
 
 - `pinyin_english_stem(word text) -> text`：Porter2/Snowball 英文词干提取（自动去除 `'s` / `’s` 所有格与重音符号）。
 - `pinyin_english_normalize(value text, stem bool DEFAULT true) -> text`：英文重音、全角字符、连字、所有格规范化与可选词干提取。
@@ -69,7 +71,7 @@ SELECT * FROM public.pinyin_upgrade_dictionary('merge');
 
 ### 4. 可选保守实体保护过滤
 
-- `pinyin_word_romanize_filtered(origin text [, suffix text]) -> text`：在保留短文本（`<= 4` token）、多字词、专名与否定词的前提下，仅过滤长句中孤立结构/语气助词（如 `的`、`了`、`吗/呢/吧` 等）；默认 `pinyin_word_romanize` 行为不受影响。
+- `pinyin_word_romanize_filtered(origin text [, suffix text]) -> text`：在保留短文本（`<= 4` token）、多字词、专名与否定词的前提下，仅过滤长句中孤立结构/语气助词（如 `的`、`了`、`呢`、`吧` 等）；默认 `pinyin_word_romanize` 行为不受影响。
 - `pinyin_word_romanize_filtered_batch(origins text[] [, suffix text]) -> text[]`：批量过滤转换。
 
 ### 5. `pg_search` 查询 Helper（可选）
@@ -104,7 +106,12 @@ CREATE TABLE items (
 );
 
 CREATE INDEX items_bm25_idx ON items
-USING paradedb (id, (pinyin::pdb.whitespace), (initials::pdb.whitespace));
+USING paradedb (
+  id,
+  (title::pdb.icu('stemmer=english', 'ascii_folding=true')),
+  (pinyin::pdb.whitespace),
+  (initials::pdb.whitespace)
+);
 
 INSERT INTO items (title) VALUES
   ('中国银行北京分行'),

@@ -332,6 +332,14 @@ pub fn is_apostrophe(ch: char) -> bool {
     matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{FF07}')
 }
 
+#[inline]
+pub fn is_combining_diacritic(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0xFE20..=0xFE2F
+    )
+}
+
 /// Fold fullwidth ASCII, Latin diacritics, and common Latin ligatures into ASCII lowercase.
 pub fn fold_latin_char(ch: char, out: &mut String) -> bool {
     if ch.is_ascii_alphanumeric() {
@@ -382,6 +390,10 @@ pub fn fold_latin_char(ch: char, out: &mut String) -> bool {
         }
         'þ' | 'Þ' => {
             out.push_str("th");
+            return true;
+        }
+        'ı' => {
+            out.push('i');
             return true;
         }
         _ => {}
@@ -494,7 +506,7 @@ pub fn normalize_english_text(input: &str, stem: bool) -> String {
         }
         let mut end = start + ch.len_utf8();
         while let Some(&(next_idx, next_ch)) = chars.peek() {
-            if is_latin_or_alnum_char(next_ch) {
+            if is_latin_or_alnum_char(next_ch) || is_combining_diacritic(next_ch) {
                 end = next_idx + next_ch.len_utf8();
                 chars.next();
             } else if is_apostrophe(next_ch) {
@@ -664,5 +676,24 @@ mod tests {
         );
         assert_eq!(stem_english_word("Databases"), "databas");
         assert_eq!(stem_english_word("User's"), "user");
+        assert_eq!(
+            normalize_english_text("Cafe\u{0301}'s nai\u{0308}ve re\u{0301}sume\u{0301}s", true),
+            "cafe naiv resum"
+        );
+        assert_eq!(
+            normalize_english_text(
+                "Cafe\u{0301}'s nai\u{0308}ve re\u{0301}sume\u{0301}s",
+                false
+            ),
+            "cafe naive resumes"
+        );
+        assert_eq!(
+            normalize_english_text("İstanbul ıstanbul", false),
+            "istanbul istanbul"
+        );
+        assert_eq!(
+            normalize_english_text("\u{0301}Cafe\u{0301}", false),
+            "cafe"
+        );
     }
 }

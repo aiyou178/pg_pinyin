@@ -94,6 +94,22 @@ SELECT is(
   ARRAY['postgresql run', NULL, 'chong qing cafe']::text[],
   'english batch preserves NULL elements'
 );
+SELECT is(
+  public.pinyin_english_normalize(
+    'Cafe' || chr(769) || '''s re' || chr(769) || 'sume' || chr(769) || 's İstanbul ıstanbul',
+    true
+  ),
+  'cafe resum istanbul istanbul',
+  'english normalize handles NFD combining diacritics and Turkish dotted/dotless I'
+);
+SELECT is(
+  public.pinyin_word_romanize_english(
+    '上海 Cafe' || chr(769) || '''s re' || chr(769) || 'sume' || chr(769) || 's',
+    true
+  ),
+  'shang hai cafe resum',
+  'mixed Chinese + NFD English romanization keeps NFD words intact'
+);
 
 -- 3. Positional initials side field (Candidate 2).
 SELECT is(
@@ -120,6 +136,16 @@ SELECT is(
   public.pinyin_initials_query_tokens('中国银行'),
   ARRAY['z', 'g', 'y', 'h']::text[],
   'initials query tokens romanizes Han input into positional initials'
+);
+SELECT is(
+  public.pinyin_initials('二〇〇八'),
+  'e l l b',
+  'initials maps non-Han dictionary char 〇 consistently'
+);
+SELECT is(
+  public.pinyin_initials_query_tokens('二〇〇八'),
+  ARRAY['e', 'l', 'l', 'b']::text[],
+  'initials query tokens matches pinyin_initials for 〇'
 );
 
 -- Suffix overlay changes initials when reading changes.
@@ -164,6 +190,27 @@ SELECT is(
   public.pinyin_initials('重庆银行', 'init_probe'),
   'z q y h',
   'override remains active after prune'
+);
+
+-- Duplicate-key PK-less suffix table: pruning deletes only redundant (key, pinyin) rows.
+CREATE TABLE pinyin.pinyin_words_dup_probe (
+  word text NOT NULL,
+  pinyin text NOT NULL
+);
+INSERT INTO pinyin.pinyin_words_dup_probe VALUES
+  ('银行', 'yin hang'),
+  ('银行', 'yin xing override'),
+  ('银行', 'yin hang');
+SELECT results_eq(
+  $$SELECT table_name, total_rows, redundant_rows, override_rows, pruned_rows
+    FROM public.pinyin_reconcile_suffix_dictionary('dup_probe', true)$$,
+  $$VALUES ('pinyin_words_dup_probe'::text, 3::bigint, 2::bigint, 1::bigint, 2::bigint)$$,
+  'duplicate-key suffix prune removes only redundant pairs and counts exact deletions'
+);
+SELECT is(
+  (SELECT pinyin FROM pinyin.pinyin_words_dup_probe),
+  'yin xing override',
+  'duplicate-key suffix prune preserves override row sharing the same key'
 );
 
 -- 5. Smooth base dictionary upgrade strategies (merge, sync, reset).
