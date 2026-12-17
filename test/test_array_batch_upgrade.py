@@ -1,4 +1,4 @@
-"""Genuine 0.0.8 -> 0.0.10 native-array/batch upgrades, opt-in via TEST_UPGRADE_DSN.
+"""Genuine 0.0.8 -> 0.0.11 native-array/batch upgrades, opt-in via TEST_UPGRADE_DSN.
 
 Install both release SQL files, the upgrade chain, and the current shared library.
 Every database is isolated and removed, including after an assertion failure.
@@ -14,7 +14,7 @@ from psycopg.conninfo import make_conninfo
 
 
 OLD_VERSION = "0.0.8"
-NEW_VERSION = "0.0.10"
+NEW_VERSION = "0.0.11"
 NEW_SIGNATURES = (
     "public.pinyin_word_romanize_batch(text[])",
     "public.pinyin_word_romanize_batch(text[],text)",
@@ -23,6 +23,26 @@ ALL_NEW_SIGNATURES = NEW_SIGNATURES + (
     "public.pinyin_regex_phrase_patterns_mode(text,text,boolean)",
     "public.pinyin_regex_phrase_mode(text,text,integer,integer,boolean)",
     "public.pinyin_phrase(text,integer)",
+    "public.pinyin_english_stem(text)",
+    "public.pinyin_english_normalize(text,boolean)",
+    "public.pinyin_word_romanize_english(text,boolean)",
+    "public.pinyin_word_romanize_english(text,text,boolean)",
+    "public.pinyin_word_romanize_english_batch(text[],boolean)",
+    "public.pinyin_word_romanize_english_batch(text[],text,boolean)",
+    "public.pinyin_initials(text)",
+    "public.pinyin_initials(text,text)",
+    "public.pinyin_initials_batch(text[])",
+    "public.pinyin_initials_batch(text[],text)",
+    "public.pinyin_initials_query_tokens(text)",
+    "public.pinyin_initials_phrase(text,integer)",
+    "public.pinyin_word_romanize_filtered(text)",
+    "public.pinyin_word_romanize_filtered(text,text)",
+    "public.pinyin_word_romanize_filtered_batch(text[])",
+    "public.pinyin_word_romanize_filtered_batch(text[],text)",
+    "public.pinyin_dictionary_status()",
+    "public.pinyin_upgrade_dictionary(text)",
+    "public.pinyin_suffix_dictionary_status(text)",
+    "public.pinyin_reconcile_suffix_dictionary(text,boolean)",
 )
 CUSTOM_WORD = "升级批量探针"
 CUSTOM_READING = "sheng ji pi liang tan zhen"

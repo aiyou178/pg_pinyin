@@ -127,7 +127,7 @@ SELECT is(public.pinyin_phrase('xi''an')::text,pdb.phrase_array(ARRAY['xi','an']
 SELECT is(public.sql_pinyin_phrase('xi’an')::text,pdb.phrase_array(ARRAY['xi','an'])::text,
           'SQL curly boundary uses a pretokenized phrase array');
 SELECT is(public.pinyin_phrase('xi an',2)::text,
-          paradedb.slop_to_query(paradedb.query_to_slop(pdb.phrase_array(ARRAY['xi','an']),2,true))::text,
+          pdb.slop_to_query(pdb.query_to_slop(pdb.phrase_array(ARRAY['xi','an']),2,true))::text,
           'positive slope is native phrase slop');
 SELECT is(public.sql_pinyin_phrase('xi an',2)::text,public.pinyin_phrase('xi an',2)::text,
           'SQL and Rust phrase slop have identical query structure');

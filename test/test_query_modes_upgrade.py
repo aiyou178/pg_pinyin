@@ -1,4 +1,4 @@
-"""Real 0.0.8 -> 0.0.10 installs/upgrades; opt in with TEST_UPGRADE_DSN.
+"""Real 0.0.8 -> 0.0.11 installs/upgrades; opt in with TEST_UPGRADE_DSN.
 
 The server must already have both version installation SQL files, the upgrade
 SQL chain, and the current shared library. This test never synthesizes an old
@@ -15,11 +15,35 @@ from psycopg.conninfo import make_conninfo
 
 
 OLD_VERSION = "0.0.8"
-NEW_VERSION = "0.0.10"
+NEW_VERSION = "0.0.11"
 PATTERNS_SIGNATURE = "public.pinyin_regex_phrase_patterns_mode(text,text,boolean)"
 QUERY_SIGNATURE = "public.pinyin_regex_phrase_mode(text,text,integer,integer,boolean)"
 PHRASE_SIGNATURE = "public.pinyin_phrase(text,integer)"
 NEW_SIGNATURES = (PATTERNS_SIGNATURE, QUERY_SIGNATURE, PHRASE_SIGNATURE)
+EXTRA_UPGRADE_SIGNATURES = (
+    "public.pinyin_word_romanize_batch(text[])",
+    "public.pinyin_word_romanize_batch(text[],text)",
+    "public.pinyin_english_stem(text)",
+    "public.pinyin_english_normalize(text,boolean)",
+    "public.pinyin_word_romanize_english(text,boolean)",
+    "public.pinyin_word_romanize_english(text,text,boolean)",
+    "public.pinyin_word_romanize_english_batch(text[],boolean)",
+    "public.pinyin_word_romanize_english_batch(text[],text,boolean)",
+    "public.pinyin_initials(text)",
+    "public.pinyin_initials(text,text)",
+    "public.pinyin_initials_batch(text[])",
+    "public.pinyin_initials_batch(text[],text)",
+    "public.pinyin_initials_query_tokens(text)",
+    "public.pinyin_initials_phrase(text,integer)",
+    "public.pinyin_word_romanize_filtered(text)",
+    "public.pinyin_word_romanize_filtered(text,text)",
+    "public.pinyin_word_romanize_filtered_batch(text[])",
+    "public.pinyin_word_romanize_filtered_batch(text[],text)",
+    "public.pinyin_dictionary_status()",
+    "public.pinyin_upgrade_dictionary(text)",
+    "public.pinyin_suffix_dictionary_status(text)",
+    "public.pinyin_reconcile_suffix_dictionary(text,boolean)",
+)
 LEGACY_SIGNATURES = (
     "public.pinyin_regex_phrase_patterns(text)",
     "public.pinyin_regex_phrase_patterns(text,boolean)",
@@ -234,12 +258,19 @@ class QueryModesUpgradeTests(unittest.TestCase):
                 ).fetchall(), [(item,) for item in expected])
 
     def assert_native_phrase(self, connection):
+        slop_schema = (
+            "pdb"
+            if connection.execute(
+                "SELECT to_regprocedure('pdb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL"
+            ).fetchone()[0]
+            else "paradedb"
+        )
         self.assertEqual(connection.execute(
             "SELECT public.pinyin_phrase('an')::text = pdb.term('an')::text, "
             "public.pinyin_phrase('xi''an')::text = pdb.phrase_array(ARRAY['xi','an'])::text, "
             "public.pinyin_phrase('xi’an', 0)::text = public.pinyin_phrase('xi‘an', NULL)::text, "
-            "public.pinyin_phrase('xi an', 2)::text = "
-            "paradedb.slop_to_query(paradedb.query_to_slop(pdb.phrase_array(ARRAY['xi','an']),2,true))::text, "
+            f"public.pinyin_phrase('xi an', 2)::text = "
+            f"{slop_schema}.slop_to_query({slop_schema}.query_to_slop(pdb.phrase_array(ARRAY['xi','an']),2,true))::text, "
             "public.pinyin_phrase('an', 2)::text = pdb.term('an')::text, "
             "public.pinyin_phrase('LǛ LIÁNG')::text = pdb.phrase_array(ARRAY['lv','liang'])::text, "
             "public.pinyin_phrase('invalid!')::text = pdb.empty()::text, "
@@ -495,8 +526,11 @@ class QueryModesUpgradeTests(unittest.TestCase):
             self.assertEqual({name: new_oids.get(name) for name in old_oids}, old_oids)
             upgraded_legacy_catalog = self.legacy_catalog(connection)
             self.assertEqual(upgraded_legacy_catalog, self.upgraded_legacy_catalog(old_catalog))
-            # The 0.0.9 migration also adds the two document-batch functions.
-            self.assertEqual(len(new_oids), len(old_oids) + len(NEW_SIGNATURES) + 2)
+            # The 0.0.9..0.0.11 chain adds the batch and roadmap functions.
+            self.assertEqual(
+                len(new_oids),
+                len(old_oids) + len(NEW_SIGNATURES) + len(EXTRA_UPGRADE_SIGNATURES),
+            )
             self.assertEqual(connection.execute(
                 "SELECT public.pinyin_regex_phrase('lunlun', NULL, 4)::text, "
                 "public.pinyin_regex_phrase(NULL, NULL, 4) IS NULL, "
@@ -552,7 +586,10 @@ class QueryModesUpgradeTests(unittest.TestCase):
                         new_oids = self.owned_function_oids(connection)
                         self.assertEqual({name: new_oids.get(name) for name in old_oids}, old_oids)
                         self.assertEqual(self.legacy_catalog(connection), self.upgraded_legacy_catalog(old_catalog))
-                        self.assertEqual(len(new_oids), len(old_oids) + len(NEW_SIGNATURES) + 2)
+                        self.assertEqual(
+                            len(new_oids),
+                            len(old_oids) + len(NEW_SIGNATURES) + len(EXTRA_UPGRADE_SIGNATURES),
+                        )
                     self.assertEqual(self.version(connection), NEW_VERSION)
                     catalogs.append(self.assert_mode_catalog(connection, False))
                     self.assert_patterns(connection)

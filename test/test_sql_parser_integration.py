@@ -126,7 +126,7 @@ class SqlParserIntegrationTests(unittest.TestCase):
             pg_search_version = connection.execute(
                 "SELECT extversion FROM pg_extension WHERE extname = 'pg_search'"
             ).fetchone()[0]
-        self.assertIn(major, (18, 19))
+        self.assertIn(major, (15, 16, 17, 18, 19))
         with tempfile.TemporaryDirectory(prefix="pinyin_sql_parser_report_") as directory:
             raw_path = Path(directory) / "report.json.gz"
             markdown_path = Path(directory) / "report.md"

@@ -1,16 +1,21 @@
 #[cfg(feature = "extension")]
 pgrx::pg_module_magic!();
 
+pub mod english;
+pub mod frozen_dict;
 pub mod query_modes;
 pub mod regex_phrase;
 pub mod romanization;
 
 #[cfg(feature = "extension")]
 mod extension {
+    use crate::english;
+    use crate::frozen_dict::FrozenBundle;
     use crate::query_modes::{self, PinyinQueryDictionary};
     use crate::regex_phrase::{self, RegexTokenDictionary};
     use crate::romanization::{
-        self, CharDictionary, CharDictionaryBuilder, WordTrie, WordTrieBuilder,
+        self, CharDictionary, CharDictionaryBuilder, CharLookup, WordLookup, WordTrie,
+        WordTrieBuilder,
     };
     use std::cell::Cell;
     use std::collections::HashMap;
@@ -29,11 +34,21 @@ mod extension {
     const EMBEDDED_MAPPING_CSV: &str = include_str!("../sql/data/pinyin_mapping.csv");
     const EMBEDDED_TOKEN_CSV: &str = include_str!("../sql/data/pinyin_token.csv");
     const EMBEDDED_WORDS_CSV: &str = include_str!("../sql/data/pinyin_words.csv");
+    include!(concat!(env!("OUT_DIR"), "/embedded_dict_digest.rs"));
+    static EMBEDDED_FROZEN_BUNDLE_BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/frozen_dict.bin"));
+    static EMBEDDED_FROZEN_BUNDLE: OnceLock<FrozenBundle<'static>> = OnceLock::new();
+
+    fn embedded_frozen_bundle() -> &'static FrozenBundle<'static> {
+        EMBEDDED_FROZEN_BUNDLE
+            .get_or_init(|| FrozenBundle::from_bytes(EMBEDDED_FROZEN_BUNDLE_BYTES))
+    }
 
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     struct DictionaryVersion {
         counter: i64,
         metadata_xmin: i64,
+        use_frozen: bool,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -442,6 +457,37 @@ mod extension {
         if let Err(err) = Spi::run(&space_sql) {
             error!("failed ensuring space mapping row: {err}");
         }
+
+        if has_frozen_meta_columns() {
+            let meta_sql = format!(
+                "UPDATE {s}.pinyin_dictionary_meta \
+                 SET version = version + 1, embedded_digest = {digest}, dirty = false \
+                 WHERE singleton",
+                s = DICTIONARY_SCHEMA,
+                digest = sql_literal(EMBEDDED_DICT_DIGEST),
+            );
+            if let Err(err) = Spi::run(&meta_sql) {
+                error!("failed recording embedded dictionary digest: {err}");
+            }
+            VERSION_SNAPSHOT.with(|cache| cache.set(None));
+        }
+    }
+
+    fn has_frozen_meta_columns() -> bool {
+        unsafe {
+            let namespace_oid = pg_sys::get_namespace_oid(c"pinyin".as_ptr(), true);
+            if namespace_oid == pg_sys::InvalidOid {
+                return false;
+            }
+            let meta_relid =
+                pg_sys::get_relname_relid(c"pinyin_dictionary_meta".as_ptr(), namespace_oid);
+            if meta_relid == pg_sys::InvalidOid {
+                return false;
+            }
+            let invalid = pg_sys::InvalidAttrNumber as pg_sys::AttrNumber;
+            pg_sys::get_attnum(meta_relid, c"dirty".as_ptr()) != invalid
+                && pg_sys::get_attnum(meta_relid, c"embedded_digest".as_ptr()) != invalid
+        }
     }
 
     fn fetch_dictionary_version() -> DictionaryVersion {
@@ -464,13 +510,36 @@ mod extension {
     }
 
     fn read_dictionary_version() -> DictionaryVersion {
+        // Spi::get_one uses a mutable SPI call even for SELECT and assigns an
+        // XID, which is forbidden in parallel workers. Keep these reads read-only.
+        // A rolled-back subtransaction can reuse its counter, but not its row xmin.
+        if has_frozen_meta_columns() {
+            let sql = format!(
+                "SELECT version, xmin::text::bigint, \
+                        COALESCE(NOT dirty AND embedded_digest = {digest}, false) \
+                 FROM {s}.pinyin_dictionary_meta WHERE singleton",
+                s = DICTIONARY_SCHEMA,
+                digest = sql_literal(EMBEDDED_DICT_DIGEST),
+            );
+            return match Spi::connect(|client| {
+                client
+                    .select(&sql, Some(1), &[])?
+                    .first()
+                    .get_three::<i64, i64, bool>()
+            }) {
+                Ok((Some(counter), Some(metadata_xmin), Some(use_frozen))) => DictionaryVersion {
+                    counter,
+                    metadata_xmin,
+                    use_frozen,
+                },
+                _ => DictionaryVersion::default(),
+            };
+        }
+
         let sql = format!(
             "SELECT version, xmin::text::bigint FROM {s}.pinyin_dictionary_meta WHERE singleton",
             s = DICTIONARY_SCHEMA
         );
-        // Spi::get_one uses a mutable SPI call even for SELECT and assigns an
-        // XID, which is forbidden in parallel workers. Keep these reads read-only.
-        // A rolled-back subtransaction can reuse its counter, but not its row xmin.
         match Spi::connect(|client| {
             client
                 .select(&sql, Some(1), &[])?
@@ -480,6 +549,7 @@ mod extension {
             Ok((Some(counter), Some(metadata_xmin))) => DictionaryVersion {
                 counter,
                 metadata_xmin,
+                use_frozen: false,
             },
             _ => DictionaryVersion::default(),
         }
@@ -552,6 +622,31 @@ mod extension {
             }
             f(&cache)
         }
+    }
+
+    fn with_char_dictionary_lookup<R>(f: impl FnOnce(CharLookup<'_>) -> R) -> R {
+        let version = fetch_dictionary_version();
+        if version.use_frozen {
+            return f(CharLookup::Frozen(embedded_frozen_bundle().chars));
+        }
+        with_char_dictionary_cache(|chars| f(CharLookup::Live(chars)))
+    }
+
+    fn with_dictionary_lookup<R>(f: impl FnOnce(CharLookup<'_>, WordLookup<'_>) -> R) -> R {
+        let version = fetch_dictionary_version();
+        if version.use_frozen {
+            let bundle = embedded_frozen_bundle();
+            return f(
+                CharLookup::Frozen(bundle.chars),
+                WordLookup::FrozenTrie(bundle.words),
+            );
+        }
+        with_dictionary_cache(|cache| {
+            f(
+                CharLookup::Live(&cache.char_dict),
+                WordLookup::Live(&cache.word_trie),
+            )
+        })
     }
 
     fn canonicalize_table_suffix(suffix: &str) -> Option<String> {
@@ -1039,15 +1134,17 @@ mod extension {
     }
 
     fn pinyin_char_romanize_impl(origin: &str) -> String {
-        with_char_dictionary_cache(|chars| romanization::romanize_chars(origin, chars, None))
+        with_char_dictionary_lookup(|chars| {
+            romanization::romanize_chars_with_lookup(origin, chars, None)
+        })
     }
 
     fn pinyin_char_romanize_with_suffix_impl(origin: &str, suffix: &str) -> String {
         match canonicalize_table_suffix(suffix) {
             Some(suffix) => {
                 let (char_overlay, _) = get_suffix_overlays(&suffix, false);
-                with_char_dictionary_cache(|chars| {
-                    romanization::romanize_chars(origin, chars, char_overlay.as_deref())
+                with_char_dictionary_lookup(|chars| {
+                    romanization::romanize_chars_with_lookup(origin, chars, char_overlay.as_deref())
                 })
             }
             None => pinyin_char_romanize_impl(origin),
@@ -1055,8 +1152,8 @@ mod extension {
     }
 
     fn pinyin_word_romanize_impl(origin: &str) -> String {
-        with_dictionary_cache(|cache| {
-            romanization::romanize([origin], &cache.char_dict, None, &cache.word_trie, None)
+        with_dictionary_lookup(|chars, words| {
+            romanization::romanize_with_lookup([origin], chars, None, words, None)
         })
     }
 
@@ -1064,12 +1161,12 @@ mod extension {
         match canonicalize_table_suffix(suffix) {
             Some(canonical_suffix) => {
                 let (char_overlay, word_overlay) = get_suffix_overlays(&canonical_suffix, true);
-                with_dictionary_cache(|cache| {
-                    romanization::romanize(
+                with_dictionary_lookup(|chars, words| {
+                    romanization::romanize_with_lookup(
                         [origin],
-                        &cache.char_dict,
+                        chars,
                         char_overlay.as_deref(),
-                        &cache.word_trie,
+                        words,
                         word_overlay.as_deref(),
                     )
                 })
@@ -1080,9 +1177,9 @@ mod extension {
 
     fn romanize_document_batch_with_dicts(
         origins: &Array<&str>,
-        base_chars: &CharDictionary,
+        base_chars: CharLookup<'_>,
         overlay_chars: Option<&CharDictionary>,
-        base_words: &WordTrie,
+        base_words: WordLookup<'_>,
         overlay_words: Option<&WordTrie>,
     ) -> Vec<Option<String>> {
         let mut scratch = Vec::new();
@@ -1090,7 +1187,84 @@ mod extension {
             .iter()
             .map(|origin| {
                 origin.map(|origin| {
-                    romanization::romanize_with_scratch(
+                    romanization::romanize_with_lookup_scratch(
+                        [origin],
+                        base_chars,
+                        overlay_chars,
+                        base_words,
+                        overlay_words,
+                        &mut scratch,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn romanize_english_batch_with_dicts(
+        origins: &Array<&str>,
+        base_chars: CharLookup<'_>,
+        overlay_chars: Option<&CharDictionary>,
+        base_words: WordLookup<'_>,
+        overlay_words: Option<&WordTrie>,
+        stem: bool,
+    ) -> Vec<Option<String>> {
+        let mut scratch = Vec::new();
+        origins
+            .iter()
+            .map(|origin| {
+                origin.map(|origin| {
+                    romanization::romanize_english_with_lookup_scratch(
+                        [origin],
+                        base_chars,
+                        overlay_chars,
+                        base_words,
+                        overlay_words,
+                        stem,
+                        &mut scratch,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn romanize_initials_batch_with_dicts(
+        origins: &Array<&str>,
+        base_chars: CharLookup<'_>,
+        overlay_chars: Option<&CharDictionary>,
+        base_words: WordLookup<'_>,
+        overlay_words: Option<&WordTrie>,
+    ) -> Vec<Option<String>> {
+        let mut scratch = Vec::new();
+        origins
+            .iter()
+            .map(|origin| {
+                origin.map(|origin| {
+                    romanization::romanize_initials_with_lookup_scratch(
+                        [origin],
+                        base_chars,
+                        overlay_chars,
+                        base_words,
+                        overlay_words,
+                        &mut scratch,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn romanize_filtered_batch_with_dicts(
+        origins: &Array<&str>,
+        base_chars: CharLookup<'_>,
+        overlay_chars: Option<&CharDictionary>,
+        base_words: WordLookup<'_>,
+        overlay_words: Option<&WordTrie>,
+    ) -> Vec<Option<String>> {
+        let mut scratch = Vec::new();
+        origins
+            .iter()
+            .map(|origin| {
+                origin.map(|origin| {
+                    romanization::romanize_filtered_with_lookup_scratch(
                         [origin],
                         base_chars,
                         overlay_chars,
@@ -1117,14 +1291,8 @@ mod extension {
             return empty;
         }
         // One version check/cache snapshot per explicit batch, never per transaction.
-        with_dictionary_cache(|cache| {
-            romanize_document_batch_with_dicts(
-                &origins,
-                &cache.char_dict,
-                None,
-                &cache.word_trie,
-                None,
-            )
+        with_dictionary_lookup(|chars, words| {
+            romanize_document_batch_with_dicts(&origins, chars, None, words, None)
         })
     }
 
@@ -1140,24 +1308,18 @@ mod extension {
         match canonical_suffix {
             Some(canonical_suffix) => {
                 let (char_overlay, word_overlay) = get_suffix_overlays(&canonical_suffix, true);
-                with_dictionary_cache(|cache| {
+                with_dictionary_lookup(|chars, words| {
                     romanize_document_batch_with_dicts(
                         &origins,
-                        &cache.char_dict,
+                        chars,
                         char_overlay.as_deref(),
-                        &cache.word_trie,
+                        words,
                         word_overlay.as_deref(),
                     )
                 })
             }
-            None => with_dictionary_cache(|cache| {
-                romanize_document_batch_with_dicts(
-                    &origins,
-                    &cache.char_dict,
-                    None,
-                    &cache.word_trie,
-                    None,
-                )
+            None => with_dictionary_lookup(|chars, words| {
+                romanize_document_batch_with_dicts(&origins, chars, None, words, None)
             }),
         }
     }
@@ -1167,14 +1329,8 @@ mod extension {
         fcinfo: pg_sys::FunctionCallInfo,
     ) -> String {
         if let Some(result) = with_tokenizer_input_tokens(tokenizer_input, fcinfo, |tokens| {
-            with_dictionary_cache(|cache| {
-                romanization::romanize(
-                    tokens.iter().copied(),
-                    &cache.char_dict,
-                    None,
-                    &cache.word_trie,
-                    None,
-                )
+            with_dictionary_lookup(|chars, words| {
+                romanization::romanize_with_lookup(tokens.iter().copied(), chars, None, words, None)
             })
         }) {
             return result;
@@ -1197,22 +1353,22 @@ mod extension {
             match canonical_suffix.as_deref() {
                 Some(canonical_suffix) => {
                     let (char_overlay, word_overlay) = get_suffix_overlays(canonical_suffix, true);
-                    with_dictionary_cache(|cache| {
-                        romanization::romanize(
+                    with_dictionary_lookup(|chars, words| {
+                        romanization::romanize_with_lookup(
                             tokens.iter().copied(),
-                            &cache.char_dict,
+                            chars,
                             char_overlay.as_deref(),
-                            &cache.word_trie,
+                            words,
                             word_overlay.as_deref(),
                         )
                     })
                 }
-                None => with_dictionary_cache(|cache| {
-                    romanization::romanize(
+                None => with_dictionary_lookup(|chars, words| {
+                    romanization::romanize_with_lookup(
                         tokens.iter().copied(),
-                        &cache.char_dict,
+                        chars,
                         None,
-                        &cache.word_trie,
+                        words,
                         None,
                     )
                 }),
@@ -1225,12 +1381,12 @@ mod extension {
             Some(text) => match canonical_suffix.as_deref() {
                 Some(canonical_suffix) => {
                     let (char_overlay, word_overlay) = get_suffix_overlays(canonical_suffix, true);
-                    with_dictionary_cache(|cache| {
-                        romanization::romanize(
+                    with_dictionary_lookup(|chars, words| {
+                        romanization::romanize_with_lookup(
                             [text.as_str()],
-                            &cache.char_dict,
+                            chars,
                             char_overlay.as_deref(),
-                            &cache.word_trie,
+                            words,
                             word_overlay.as_deref(),
                         )
                     })
@@ -1349,6 +1505,834 @@ mod extension {
         true
     }
 
+    // --- Roadmap Item 4: English stemming & normalization ---
+
+    #[pg_extern(immutable, strict, parallel_safe)]
+    fn pinyin_english_stem(word: &str) -> String {
+        english::stem_english_word(word)
+    }
+
+    #[pg_extern(immutable, strict, parallel_safe)]
+    fn pinyin_english_normalize(value: &str, stem: default!(bool, true)) -> String {
+        english::normalize_english_text(value, stem)
+    }
+
+    #[pg_extern(immutable, strict, parallel_safe)]
+    fn pinyin_word_romanize_english(origin: &str, stem: default!(bool, true)) -> String {
+        let mut scratch = Vec::new();
+        with_dictionary_lookup(|chars, words| {
+            romanization::romanize_english_with_lookup_scratch(
+                [origin],
+                chars,
+                None,
+                words,
+                None,
+                stem,
+                &mut scratch,
+            )
+        })
+    }
+
+    #[pg_extern(
+        immutable,
+        strict,
+        parallel_safe,
+        name = "pinyin_word_romanize_english"
+    )]
+    fn pinyin_word_romanize_english_with_suffix(
+        origin: &str,
+        suffix: &str,
+        stem: default!(bool, true),
+    ) -> String {
+        let mut scratch = Vec::new();
+        match canonicalize_table_suffix(suffix) {
+            Some(canonical_suffix) => {
+                let (char_overlay, word_overlay) = get_suffix_overlays(&canonical_suffix, true);
+                with_dictionary_lookup(|chars, words| {
+                    romanization::romanize_english_with_lookup_scratch(
+                        [origin],
+                        chars,
+                        char_overlay.as_deref(),
+                        words,
+                        word_overlay.as_deref(),
+                        stem,
+                        &mut scratch,
+                    )
+                })
+            }
+            None => with_dictionary_lookup(|chars, words| {
+                romanization::romanize_english_with_lookup_scratch(
+                    [origin],
+                    chars,
+                    None,
+                    words,
+                    None,
+                    stem,
+                    &mut scratch,
+                )
+            }),
+        }
+    }
+
+    #[pg_extern(stable, strict, parallel_safe)]
+    fn pinyin_word_romanize_english_batch(
+        origins: Array<&str>,
+        stem: default!(bool, true),
+    ) -> Vec<Option<String>> {
+        if let Some(empty) = empty_document_batch(&origins) {
+            return empty;
+        }
+        with_dictionary_lookup(|chars, words| {
+            romanize_english_batch_with_dicts(&origins, chars, None, words, None, stem)
+        })
+    }
+
+    #[pg_extern(
+        stable,
+        strict,
+        parallel_safe,
+        name = "pinyin_word_romanize_english_batch"
+    )]
+    fn pinyin_word_romanize_english_batch_with_suffix(
+        origins: Array<&str>,
+        suffix: &str,
+        stem: default!(bool, true),
+    ) -> Vec<Option<String>> {
+        let canonical_suffix = canonicalize_table_suffix(suffix);
+        if let Some(empty) = empty_document_batch(&origins) {
+            return empty;
+        }
+        match canonical_suffix {
+            Some(canonical_suffix) => {
+                let (char_overlay, word_overlay) = get_suffix_overlays(&canonical_suffix, true);
+                with_dictionary_lookup(|chars, words| {
+                    romanize_english_batch_with_dicts(
+                        &origins,
+                        chars,
+                        char_overlay.as_deref(),
+                        words,
+                        word_overlay.as_deref(),
+                        stem,
+                    )
+                })
+            }
+            None => with_dictionary_lookup(|chars, words| {
+                romanize_english_batch_with_dicts(&origins, chars, None, words, None, stem)
+            }),
+        }
+    }
+
+    // --- Candidate 2: Optional positional initials side field ---
+
+    #[pg_extern(immutable, strict, parallel_safe)]
+    fn pinyin_initials(origin: &str) -> String {
+        let mut scratch = Vec::new();
+        with_dictionary_lookup(|chars, words| {
+            romanization::romanize_initials_with_lookup_scratch(
+                [origin],
+                chars,
+                None,
+                words,
+                None,
+                &mut scratch,
+            )
+        })
+    }
+
+    #[pg_extern(immutable, strict, parallel_safe, name = "pinyin_initials")]
+    fn pinyin_initials_with_suffix(origin: &str, suffix: &str) -> String {
+        let mut scratch = Vec::new();
+        match canonicalize_table_suffix(suffix) {
+            Some(canonical_suffix) => {
+                let (char_overlay, word_overlay) = get_suffix_overlays(&canonical_suffix, true);
+                with_dictionary_lookup(|chars, words| {
+                    romanization::romanize_initials_with_lookup_scratch(
+                        [origin],
+                        chars,
+                        char_overlay.as_deref(),
+                        words,
+                        word_overlay.as_deref(),
+                        &mut scratch,
+                    )
+                })
+            }
+            None => with_dictionary_lookup(|chars, words| {
+                romanization::romanize_initials_with_lookup_scratch(
+                    [origin],
+                    chars,
+                    None,
+                    words,
+                    None,
+                    &mut scratch,
+                )
+            }),
+        }
+    }
+
+    #[pg_extern(stable, strict, parallel_safe)]
+    fn pinyin_initials_batch(origins: Array<&str>) -> Vec<Option<String>> {
+        if let Some(empty) = empty_document_batch(&origins) {
+            return empty;
+        }
+        with_dictionary_lookup(|chars, words| {
+            romanize_initials_batch_with_dicts(&origins, chars, None, words, None)
+        })
+    }
+
+    #[pg_extern(stable, strict, parallel_safe, name = "pinyin_initials_batch")]
+    fn pinyin_initials_batch_with_suffix(
+        origins: Array<&str>,
+        suffix: &str,
+    ) -> Vec<Option<String>> {
+        let canonical_suffix = canonicalize_table_suffix(suffix);
+        if let Some(empty) = empty_document_batch(&origins) {
+            return empty;
+        }
+        match canonical_suffix {
+            Some(canonical_suffix) => {
+                let (char_overlay, word_overlay) = get_suffix_overlays(&canonical_suffix, true);
+                with_dictionary_lookup(|chars, words| {
+                    romanize_initials_batch_with_dicts(
+                        &origins,
+                        chars,
+                        char_overlay.as_deref(),
+                        words,
+                        word_overlay.as_deref(),
+                    )
+                })
+            }
+            None => with_dictionary_lookup(|chars, words| {
+                romanize_initials_batch_with_dicts(&origins, chars, None, words, None)
+            }),
+        }
+    }
+
+    #[pg_extern(immutable, strict, parallel_safe)]
+    fn pinyin_initials_query_tokens(value: &str) -> Vec<String> {
+        if value.is_ascii() {
+            let mut tokens = Vec::new();
+            for ch in value.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    tokens.push(ch.to_ascii_lowercase().to_string());
+                }
+            }
+            return tokens;
+        }
+        with_dictionary_lookup(|chars, words| {
+            romanization::initials_query_tokens_with_lookup(value, chars, None, words, None)
+        })
+    }
+
+    // --- Candidate 5: Opt-in entity/POS-protected conservative filtered pinyin ---
+
+    #[pg_extern(immutable, strict, parallel_safe)]
+    fn pinyin_word_romanize_filtered(origin: &str) -> String {
+        let mut scratch = Vec::new();
+        with_dictionary_lookup(|chars, words| {
+            romanization::romanize_filtered_with_lookup_scratch(
+                [origin],
+                chars,
+                None,
+                words,
+                None,
+                &mut scratch,
+            )
+        })
+    }
+
+    #[pg_extern(
+        immutable,
+        strict,
+        parallel_safe,
+        name = "pinyin_word_romanize_filtered"
+    )]
+    fn pinyin_word_romanize_filtered_with_suffix(origin: &str, suffix: &str) -> String {
+        let mut scratch = Vec::new();
+        match canonicalize_table_suffix(suffix) {
+            Some(canonical_suffix) => {
+                let (char_overlay, word_overlay) = get_suffix_overlays(&canonical_suffix, true);
+                with_dictionary_lookup(|chars, words| {
+                    romanization::romanize_filtered_with_lookup_scratch(
+                        [origin],
+                        chars,
+                        char_overlay.as_deref(),
+                        words,
+                        word_overlay.as_deref(),
+                        &mut scratch,
+                    )
+                })
+            }
+            None => with_dictionary_lookup(|chars, words| {
+                romanization::romanize_filtered_with_lookup_scratch(
+                    [origin],
+                    chars,
+                    None,
+                    words,
+                    None,
+                    &mut scratch,
+                )
+            }),
+        }
+    }
+
+    #[pg_extern(stable, strict, parallel_safe)]
+    fn pinyin_word_romanize_filtered_batch(origins: Array<&str>) -> Vec<Option<String>> {
+        if let Some(empty) = empty_document_batch(&origins) {
+            return empty;
+        }
+        with_dictionary_lookup(|chars, words| {
+            romanize_filtered_batch_with_dicts(&origins, chars, None, words, None)
+        })
+    }
+
+    #[pg_extern(
+        stable,
+        strict,
+        parallel_safe,
+        name = "pinyin_word_romanize_filtered_batch"
+    )]
+    fn pinyin_word_romanize_filtered_batch_with_suffix(
+        origins: Array<&str>,
+        suffix: &str,
+    ) -> Vec<Option<String>> {
+        let canonical_suffix = canonicalize_table_suffix(suffix);
+        if let Some(empty) = empty_document_batch(&origins) {
+            return empty;
+        }
+        match canonical_suffix {
+            Some(canonical_suffix) => {
+                let (char_overlay, word_overlay) = get_suffix_overlays(&canonical_suffix, true);
+                with_dictionary_lookup(|chars, words| {
+                    romanize_filtered_batch_with_dicts(
+                        &origins,
+                        chars,
+                        char_overlay.as_deref(),
+                        words,
+                        word_overlay.as_deref(),
+                    )
+                })
+            }
+            None => with_dictionary_lookup(|chars, words| {
+                romanize_filtered_batch_with_dicts(&origins, chars, None, words, None)
+            }),
+        }
+    }
+
+    // --- Roadmap Item 3: Smooth dictionary & suffix upgrade helpers ---
+
+    fn list_suffix_table_names() -> Vec<String> {
+        let sql = "SELECT c.relname::text \
+                   FROM pg_catalog.pg_class c \
+                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                   WHERE n.nspname = 'pinyin' \
+                     AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+                     AND (c.relname LIKE 'pinyin\\_mapping\\_%' ESCAPE '\\' \
+                          OR c.relname LIKE 'pinyin\\_words\\_%' ESCAPE '\\') \
+                   ORDER BY c.relname";
+        Spi::connect(|client| {
+            let rows = client.select(sql, None, &[])?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                if let Ok(Some(name)) = row.get::<String>(1) {
+                    out.push(name);
+                }
+            }
+            Ok::<Vec<String>, spi::Error>(out)
+        })
+        .unwrap_or_default()
+    }
+
+    fn spi_count_i64(sql: &str) -> i64 {
+        Spi::connect(|client| client.select(sql, Some(1), &[])?.first().get_one::<i64>())
+            .unwrap_or(None)
+            .unwrap_or(0)
+    }
+
+    fn spi_count_mut_i64(sql: &str) -> i64 {
+        Spi::get_one::<i64>(sql)
+            .unwrap_or_else(|err| error!("SPI count failed: {err}. query={sql}"))
+            .unwrap_or(0)
+    }
+
+    #[pg_extern(stable, parallel_safe)]
+    fn pinyin_dictionary_status() -> TableIterator<
+        'static,
+        (
+            name!(embedded_digest, String),
+            name!(installed_digest, Option<String>),
+            name!(is_modified, bool),
+            name!(frozen_active, bool),
+            name!(mapping_count, i64),
+            name!(words_count, i64),
+            name!(token_count, i64),
+            name!(suffix_tables, Vec<String>),
+        ),
+    > {
+        let (installed_digest, dirty) = if has_frozen_meta_columns() {
+            let meta_sql = format!(
+                "SELECT embedded_digest, dirty FROM {s}.pinyin_dictionary_meta WHERE singleton",
+                s = DICTIONARY_SCHEMA
+            );
+            match Spi::connect(|client| {
+                client
+                    .select(&meta_sql, Some(1), &[])?
+                    .first()
+                    .get_two::<String, bool>()
+            }) {
+                Ok((digest, Some(dirty))) => (digest, dirty),
+                _ => (None, true),
+            }
+        } else {
+            (None, true)
+        };
+        let frozen_active = !dirty && installed_digest.as_deref() == Some(EMBEDDED_DICT_DIGEST);
+        let is_modified = !frozen_active;
+        let mapping_count = spi_count_i64("SELECT count(*) FROM pinyin.pinyin_mapping");
+        let words_count = spi_count_i64("SELECT count(*) FROM pinyin.pinyin_words");
+        let token_count = spi_count_i64("SELECT count(*) FROM pinyin.pinyin_token");
+        let suffix_tables = list_suffix_table_names();
+        TableIterator::once((
+            EMBEDDED_DICT_DIGEST.to_string(),
+            installed_digest,
+            is_modified,
+            frozen_active,
+            mapping_count,
+            words_count,
+            token_count,
+            suffix_tables,
+        ))
+    }
+
+    fn populate_upgrade_stage_tables() {
+        let ddl = "\
+            DROP TABLE IF EXISTS pg_temp.pinyin_upgrade_stage_mapping; \
+            DROP TABLE IF EXISTS pg_temp.pinyin_upgrade_stage_words; \
+            DROP TABLE IF EXISTS pg_temp.pinyin_upgrade_stage_token; \
+            CREATE TEMP TABLE pinyin_upgrade_stage_mapping ( \
+              character text PRIMARY KEY, \
+              pinyin text NOT NULL \
+            ) ON COMMIT DROP; \
+            CREATE TEMP TABLE pinyin_upgrade_stage_words ( \
+              word text PRIMARY KEY, \
+              pinyin text NOT NULL \
+            ) ON COMMIT DROP; \
+            CREATE TEMP TABLE pinyin_upgrade_stage_token ( \
+              character text PRIMARY KEY, \
+              category smallint NOT NULL \
+            ) ON COMMIT DROP;";
+        if let Err(err) = Spi::run(ddl) {
+            error!("failed creating upgrade staging tables: {err}");
+        }
+
+        let copy_attempt = try_copy_csv_to_table(
+            "pg_temp.pinyin_upgrade_stage_mapping",
+            "character, pinyin",
+            "upg_mapping",
+            EMBEDDED_MAPPING_CSV,
+        )
+        .and_then(|_| {
+            try_copy_csv_to_table(
+                "pg_temp.pinyin_upgrade_stage_token",
+                "character, category",
+                "upg_token",
+                EMBEDDED_TOKEN_CSV,
+            )
+        })
+        .and_then(|_| {
+            try_copy_csv_to_table(
+                "pg_temp.pinyin_upgrade_stage_words",
+                "word, pinyin",
+                "upg_words",
+                EMBEDDED_WORDS_CSV,
+            )
+        });
+
+        if let Err(copy_err) = copy_attempt {
+            let truncate = "TRUNCATE pg_temp.pinyin_upgrade_stage_mapping, \
+                            pg_temp.pinyin_upgrade_stage_words, \
+                            pg_temp.pinyin_upgrade_stage_token;";
+            if let Err(err) = Spi::run(truncate) {
+                error!("failed truncating upgrade stage tables for fallback: {err}");
+            }
+            let mapping_rows = parse_embedded_string_rows(EMBEDDED_MAPPING_CSV, "mapping");
+            let token_rows = parse_embedded_token_rows(EMBEDDED_TOKEN_CSV);
+            let word_rows = parse_embedded_string_rows(EMBEDDED_WORDS_CSV, "word");
+            bulk_insert_string_rows(
+                "pg_temp.pinyin_upgrade_stage_mapping",
+                "character",
+                "pinyin",
+                &mapping_rows,
+            );
+            bulk_insert_token_rows("pg_temp.pinyin_upgrade_stage_token", &token_rows);
+            bulk_insert_string_rows(
+                "pg_temp.pinyin_upgrade_stage_words",
+                "word",
+                "pinyin",
+                &word_rows,
+            );
+            warning!("COPY-based upgrade staging failed, fallback to INSERT: {copy_err}");
+        }
+
+        if let Err(err) = Spi::run(
+            "INSERT INTO pg_temp.pinyin_upgrade_stage_mapping (character, pinyin) \
+             VALUES (' ', ' ') ON CONFLICT (character) DO NOTHING",
+        ) {
+            error!("failed ensuring space row in upgrade stage: {err}");
+        }
+    }
+
+    fn upgrade_single_dictionary_table(
+        table: &str,
+        stage: &str,
+        key_col: &str,
+        val_col: &str,
+        strategy: &str,
+    ) -> (i64, i64, i64, i64, i64) {
+        let full_table = format!("{DICTIONARY_SCHEMA}.{table}");
+        let new_in_stage = spi_count_mut_i64(&format!(
+            "SELECT count(*) FROM {stage} s \
+             WHERE NOT EXISTS (SELECT 1 FROM {full_table} l WHERE l.{key_col} = s.{key_col})"
+        ));
+        let same_in_both = spi_count_mut_i64(&format!(
+            "SELECT count(*) FROM {stage} s \
+             JOIN {full_table} l ON l.{key_col} = s.{key_col} \
+             WHERE l.{val_col} IS NOT DISTINCT FROM s.{val_col}"
+        ));
+        let diff_in_both = spi_count_mut_i64(&format!(
+            "SELECT count(*) FROM {stage} s \
+             JOIN {full_table} l ON l.{key_col} = s.{key_col} \
+             WHERE l.{val_col} IS DISTINCT FROM s.{val_col}"
+        ));
+        let custom_extra = spi_count_mut_i64(&format!(
+            "SELECT count(*) FROM {full_table} l \
+             WHERE NOT EXISTS (SELECT 1 FROM {stage} s WHERE s.{key_col} = l.{key_col})"
+        ));
+
+        match strategy {
+            "merge" => {
+                if new_in_stage > 0 {
+                    let sql = format!(
+                        "INSERT INTO {full_table} ({key_col}, {val_col}) \
+                         SELECT {key_col}, {val_col} FROM {stage} \
+                         ON CONFLICT ({key_col}) DO NOTHING"
+                    );
+                    if let Err(err) = Spi::run(&sql) {
+                        error!("failed merging {full_table}: {err}");
+                    }
+                }
+                (
+                    new_in_stage,
+                    0,
+                    same_in_both,
+                    custom_extra + diff_in_both,
+                    0,
+                )
+            }
+            "sync" => {
+                if new_in_stage > 0 || diff_in_both > 0 {
+                    let sql = format!(
+                        "INSERT INTO {full_table} ({key_col}, {val_col}) \
+                         SELECT {key_col}, {val_col} FROM {stage} \
+                         ON CONFLICT ({key_col}) DO UPDATE \
+                         SET {val_col} = EXCLUDED.{val_col} \
+                         WHERE {full_table}.{val_col} IS DISTINCT FROM EXCLUDED.{val_col}"
+                    );
+                    if let Err(err) = Spi::run(&sql) {
+                        error!("failed syncing {full_table}: {err}");
+                    }
+                }
+                (new_in_stage, diff_in_both, same_in_both, custom_extra, 0)
+            }
+            "reset" => {
+                let sql = format!(
+                    "TRUNCATE TABLE {full_table}; \
+                     INSERT INTO {full_table} ({key_col}, {val_col}) \
+                     SELECT {key_col}, {val_col} FROM {stage};"
+                );
+                if let Err(err) = Spi::run(&sql) {
+                    error!("failed resetting {full_table}: {err}");
+                }
+                (new_in_stage, diff_in_both, same_in_both, 0, custom_extra)
+            }
+            _ => unreachable!("validated strategy"),
+        }
+    }
+
+    #[pg_extern(volatile, strict, parallel_unsafe)]
+    fn pinyin_upgrade_dictionary(
+        strategy: default!(&str, "'merge'"),
+    ) -> TableIterator<
+        'static,
+        (
+            name!(table_name, String),
+            name!(inserted_rows, i64),
+            name!(updated_rows, i64),
+            name!(unchanged_rows, i64),
+            name!(preserved_custom_rows, i64),
+            name!(deleted_rows, i64),
+            name!(frozen_active, bool),
+        ),
+    > {
+        let normalized = strategy.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "merge" | "sync" | "reset") {
+            pgrx::ereport!(
+                ERROR,
+                pgrx::PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+                format!(
+                    "unsupported dictionary upgrade strategy {strategy:?}; expected 'merge', 'sync', or 'reset'"
+                )
+            );
+        }
+
+        populate_upgrade_stage_tables();
+
+        let specs = [
+            (
+                "pinyin_mapping",
+                "pg_temp.pinyin_upgrade_stage_mapping",
+                "character",
+                "pinyin",
+            ),
+            (
+                "pinyin_words",
+                "pg_temp.pinyin_upgrade_stage_words",
+                "word",
+                "pinyin",
+            ),
+            (
+                "pinyin_token",
+                "pg_temp.pinyin_upgrade_stage_token",
+                "character",
+                "category",
+            ),
+        ];
+
+        let mut results = Vec::with_capacity(specs.len());
+        let mut total_preserved = 0i64;
+        for (table, stage, key_col, val_col) in specs {
+            let (ins, upd, same, preserved, del) =
+                upgrade_single_dictionary_table(table, stage, key_col, val_col, &normalized);
+            total_preserved += preserved;
+            results.push((table.to_string(), ins, upd, same, preserved, del));
+        }
+
+        let _ = Spi::run(
+            "DROP TABLE IF EXISTS pg_temp.pinyin_upgrade_stage_mapping, \
+             pg_temp.pinyin_upgrade_stage_words, \
+             pg_temp.pinyin_upgrade_stage_token;",
+        );
+
+        let frozen_active = has_frozen_meta_columns() && total_preserved == 0;
+        if has_frozen_meta_columns() {
+            let dirty_sql = if frozen_active { "false" } else { "true" };
+            let meta_sql = format!(
+                "UPDATE {s}.pinyin_dictionary_meta \
+                 SET version = version + 1, embedded_digest = {digest}, dirty = {dirty_sql} \
+                 WHERE singleton",
+                s = DICTIONARY_SCHEMA,
+                digest = sql_literal(EMBEDDED_DICT_DIGEST),
+            );
+            if let Err(err) = Spi::run(&meta_sql) {
+                error!("failed updating dictionary upgrade metadata: {err}");
+            }
+        } else {
+            let meta_sql = format!(
+                "UPDATE {s}.pinyin_dictionary_meta SET version = version + 1 WHERE singleton",
+                s = DICTIONARY_SCHEMA,
+            );
+            let _ = Spi::run(&meta_sql);
+        }
+
+        VERSION_SNAPSHOT.with(|cache| cache.set(None));
+        clear_all_suffix_cache_impl();
+
+        let rows: Vec<_> = results
+            .into_iter()
+            .map(|(t, ins, upd, same, preserved, del)| {
+                (t, ins, upd, same, preserved, del, frozen_active)
+            })
+            .collect();
+        TableIterator::new(rows)
+    }
+
+    fn inspect_suffix_table_redundancy(
+        suffix_table: &str,
+        base_table: &str,
+        key_col: &str,
+    ) -> (i64, Vec<String>, i64) {
+        let sql = format!(
+            "SELECT s.{key_col}, s.pinyin, b.pinyin \
+             FROM {s}.{suffix_table} s \
+             LEFT JOIN {s}.{base_table} b ON b.{key_col} = s.{key_col}",
+            s = DICTIONARY_SCHEMA,
+        );
+        Spi::connect(|client| {
+            let rows = client.select(&sql, None, &[])?;
+            let mut total = 0i64;
+            let mut redundant_keys = Vec::new();
+            let mut overrides = 0i64;
+            for row in rows {
+                let Some(key) = row.get::<String>(1)? else {
+                    continue;
+                };
+                let suffix_val = row.get::<String>(2)?.unwrap_or_default();
+                let base_val = row.get::<String>(3)?;
+                total += 1;
+                if let Some(base_val) = base_val
+                    && romanization::first_reading(&suffix_val)
+                        == romanization::first_reading(&base_val)
+                {
+                    redundant_keys.push(key);
+                } else {
+                    overrides += 1;
+                }
+            }
+            Ok::<(i64, Vec<String>, i64), spi::Error>((total, redundant_keys, overrides))
+        })
+        .unwrap_or_else(|err| error!("failed inspecting suffix table {suffix_table}: {err}"))
+    }
+
+    #[pg_extern(stable, parallel_safe)]
+    fn pinyin_suffix_dictionary_status(
+        suffix: default!(Option<&str>, "NULL"),
+    ) -> TableIterator<
+        'static,
+        (
+            name!(suffix, String),
+            name!(table_name, String),
+            name!(kind, String),
+            name!(total_rows, i64),
+            name!(redundant_rows, i64),
+            name!(override_rows, i64),
+            name!(cached, bool),
+        ),
+    > {
+        let target_canonical: Vec<String> = match suffix {
+            Some(raw) => match canonicalize_table_suffix(raw) {
+                Some(canonical) => vec![canonical],
+                None => Vec::new(),
+            },
+            None => {
+                let mut suffixes = std::collections::BTreeSet::new();
+                for name in list_suffix_table_names() {
+                    if let Some(rest) = name.strip_prefix("pinyin_mapping_") {
+                        suffixes.insert(format!("_{rest}"));
+                    } else if let Some(rest) = name.strip_prefix("pinyin_words_") {
+                        suffixes.insert(format!("_{rest}"));
+                    }
+                }
+                suffixes.into_iter().collect()
+            }
+        };
+
+        let cache_guard = suffix_dictionary_cache()
+            .read()
+            .expect("suffix dictionary cache read lock poisoned");
+        let mut out = Vec::new();
+        for canonical in target_canonical {
+            let (map_oid, word_oid) = suffix_relations(&canonical);
+            let display_suffix = canonical.trim_start_matches('_').to_string();
+            let cached = cache_guard.contains_key(&canonical);
+            if map_oid != 0 {
+                let table = format!("pinyin_mapping{canonical}");
+                let (total, redundant, overrides) =
+                    inspect_suffix_table_redundancy(&table, "pinyin_mapping", "character");
+                out.push((
+                    display_suffix.clone(),
+                    table,
+                    "mapping".to_string(),
+                    total,
+                    redundant.len() as i64,
+                    overrides,
+                    cached,
+                ));
+            }
+            if word_oid != 0 {
+                let table = format!("pinyin_words{canonical}");
+                let (total, redundant, overrides) =
+                    inspect_suffix_table_redundancy(&table, "pinyin_words", "word");
+                out.push((
+                    display_suffix,
+                    table,
+                    "words".to_string(),
+                    total,
+                    redundant.len() as i64,
+                    overrides,
+                    cached,
+                ));
+            }
+        }
+        TableIterator::new(out)
+    }
+
+    #[pg_extern(volatile, strict, parallel_unsafe)]
+    fn pinyin_reconcile_suffix_dictionary(
+        suffix: &str,
+        prune_redundant: default!(bool, false),
+    ) -> TableIterator<
+        'static,
+        (
+            name!(table_name, String),
+            name!(total_rows, i64),
+            name!(redundant_rows, i64),
+            name!(override_rows, i64),
+            name!(pruned_rows, i64),
+        ),
+    > {
+        let Some(canonical) = canonicalize_table_suffix(suffix) else {
+            pgrx::ereport!(
+                ERROR,
+                pgrx::PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+                "dictionary table suffix cannot be empty"
+            );
+        };
+        let (map_oid, word_oid) = suffix_relations(&canonical);
+        let mut out = Vec::new();
+        let mut pruned_any = false;
+
+        let mut process_table = |table: String, base: &str, key_col: &str| {
+            let (total, redundant_keys, overrides) =
+                inspect_suffix_table_redundancy(&table, base, key_col);
+            let redundant_count = redundant_keys.len() as i64;
+            let mut pruned = 0i64;
+            if prune_redundant && !redundant_keys.is_empty() {
+                for chunk in redundant_keys.chunks(400) {
+                    let list = chunk
+                        .iter()
+                        .map(|k| sql_literal(k))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let del_sql = format!(
+                        "DELETE FROM {s}.{table} WHERE {key_col} IN ({list})",
+                        s = DICTIONARY_SCHEMA
+                    );
+                    if let Err(err) = Spi::run(&del_sql) {
+                        error!("failed pruning redundant rows from {table}: {err}");
+                    }
+                }
+                pruned = redundant_count;
+                pruned_any = true;
+            }
+            out.push((table, total, redundant_count, overrides, pruned));
+        };
+
+        if map_oid != 0 {
+            process_table(
+                format!("pinyin_mapping{canonical}"),
+                "pinyin_mapping",
+                "character",
+            );
+        }
+        if word_oid != 0 {
+            process_table(format!("pinyin_words{canonical}"), "pinyin_words", "word");
+        }
+
+        if pruned_any {
+            clear_suffix_cache_impl(&canonical);
+        }
+        TableIterator::new(out)
+    }
+
     extension_sql!(
         r#"
         CREATE SCHEMA IF NOT EXISTS pinyin;
@@ -1370,11 +2354,13 @@ mod extension {
 
         CREATE TABLE IF NOT EXISTS pinyin.pinyin_dictionary_meta (
           singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-          version bigint NOT NULL DEFAULT 1
+          version bigint NOT NULL DEFAULT 1,
+          embedded_digest text,
+          dirty boolean NOT NULL DEFAULT true
         );
 
-        INSERT INTO pinyin.pinyin_dictionary_meta (singleton, version)
-        VALUES (true, 1)
+        INSERT INTO pinyin.pinyin_dictionary_meta (singleton, version, embedded_digest, dirty)
+        VALUES (true, 1, NULL, true)
         ON CONFLICT (singleton) DO NOTHING;
 
         CREATE OR REPLACE FUNCTION pinyin.pinyin_dictionary_bump_version()
@@ -1383,7 +2369,8 @@ mod extension {
         AS $$
         BEGIN
           UPDATE pinyin.pinyin_dictionary_meta
-          SET version = version + 1
+          SET version = version + 1,
+              dirty = true
           WHERE singleton;
           RETURN NULL;
         END;
@@ -1558,7 +2545,12 @@ BEGIN
                 RETURN pdb.phrase_array(tokens);
               END IF;
               IF slope > 0 AND to_regtype('pdb.slop') IS NOT NULL THEN
-                IF to_regprocedure('paradedb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
+                IF to_regprocedure('pdb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
+                   AND to_regprocedure('pdb.slop_to_query(pdb.slop)') IS NOT NULL THEN
+                  RETURN pdb.slop_to_query(
+                    pdb.query_to_slop(pdb.phrase_array(tokens), slope, true)
+                  );
+                ELSIF to_regprocedure('paradedb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
                    AND to_regprocedure('paradedb.slop_to_query(pdb.slop)') IS NOT NULL THEN
                   RETURN paradedb.slop_to_query(
                     paradedb.query_to_slop(pdb.phrase_array(tokens), slope, true)
@@ -1619,20 +2611,24 @@ $pinyin_query_modes$;
         r#"
 DO $pinyin_native_phrase$
 DECLARE
-  native_phrase_available boolean := false;
+  slop_schema text := NULL;
 BEGIN
   IF to_regtype('pdb.query') IS NOT NULL THEN
-    IF to_regtype('pdb.slop') IS NOT NULL THEN
-      native_phrase_available :=
-        to_regprocedure('pdb.empty()') IS NOT NULL
-        AND to_regprocedure('pdb.term(text)') IS NOT NULL
-        AND to_regprocedure('pdb.phrase_array(text[])') IS NOT NULL
-        AND to_regprocedure('paradedb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
-        AND to_regprocedure('paradedb.slop_to_query(pdb.slop)') IS NOT NULL;
+    IF to_regtype('pdb.slop') IS NOT NULL
+       AND to_regprocedure('pdb.empty()') IS NOT NULL
+       AND to_regprocedure('pdb.term(text)') IS NOT NULL
+       AND to_regprocedure('pdb.phrase_array(text[])') IS NOT NULL THEN
+      IF to_regprocedure('pdb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
+         AND to_regprocedure('pdb.slop_to_query(pdb.slop)') IS NOT NULL THEN
+        slop_schema := 'pdb';
+      ELSIF to_regprocedure('paradedb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
+         AND to_regprocedure('paradedb.slop_to_query(pdb.slop)') IS NOT NULL THEN
+        slop_schema := 'paradedb';
+      END IF;
     END IF;
 
-    IF native_phrase_available THEN
-      EXECUTE $create_function$
+    IF slop_schema IS NOT NULL THEN
+      EXECUTE format($create_function$
         CREATE OR REPLACE FUNCTION public.pinyin_phrase(
           value text,
           slope integer DEFAULT NULL
@@ -1663,12 +2659,12 @@ BEGIN
           IF slope IS NULL OR slope = 0 THEN
             RETURN pdb.phrase_array(patterns);
           END IF;
-          RETURN paradedb.slop_to_query(
-            paradedb.query_to_slop(pdb.phrase_array(patterns), slope, true)
+          RETURN %1$I.slop_to_query(
+            %1$I.query_to_slop(pdb.phrase_array(patterns), slope, true)
           );
         END;
         $function$;
-      $create_function$;
+      $create_function$, slop_schema);
     ELSE
       EXECUTE $create_function$
         CREATE OR REPLACE FUNCTION public.pinyin_phrase(
@@ -1713,6 +2709,108 @@ $pinyin_native_phrase$;
         requires = [pinyin_regex_phrase_patterns_with_mode]
     );
 
+    extension_sql!(
+        r#"
+DO $pinyin_initials_phrase$
+DECLARE
+  slop_schema text := NULL;
+BEGIN
+  IF to_regtype('pdb.query') IS NOT NULL THEN
+    IF to_regtype('pdb.slop') IS NOT NULL
+       AND to_regprocedure('pdb.empty()') IS NOT NULL
+       AND to_regprocedure('pdb.term(text)') IS NOT NULL
+       AND to_regprocedure('pdb.phrase_array(text[])') IS NOT NULL THEN
+      IF to_regprocedure('pdb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
+         AND to_regprocedure('pdb.slop_to_query(pdb.slop)') IS NOT NULL THEN
+        slop_schema := 'pdb';
+      ELSIF to_regprocedure('paradedb.query_to_slop(pdb.query,integer,boolean)') IS NOT NULL
+         AND to_regprocedure('paradedb.slop_to_query(pdb.slop)') IS NOT NULL THEN
+        slop_schema := 'paradedb';
+      END IF;
+    END IF;
+
+    IF slop_schema IS NOT NULL THEN
+      EXECUTE format($create_function$
+        CREATE OR REPLACE FUNCTION public.pinyin_initials_phrase(
+          value text,
+          slope integer DEFAULT NULL
+        )
+        RETURNS pdb.query
+        LANGUAGE plpgsql
+        STABLE
+        PARALLEL SAFE
+        AS $function$
+        DECLARE
+          tokens text[];
+        BEGIN
+          IF value IS NULL THEN
+            RETURN NULL;
+          END IF;
+          IF slope < 0 THEN
+            RAISE EXCEPTION 'pinyin initials phrase slope must be non-negative'
+              USING ERRCODE = '22023';
+          END IF;
+
+          tokens := public.pinyin_initials_query_tokens(value);
+          IF cardinality(tokens) = 0 THEN
+            RETURN pdb.empty();
+          END IF;
+          IF cardinality(tokens) = 1 THEN
+            RETURN pdb.term(tokens[1]);
+          END IF;
+          IF slope IS NULL OR slope = 0 THEN
+            RETURN pdb.phrase_array(tokens);
+          END IF;
+          RETURN %1$I.slop_to_query(
+            %1$I.query_to_slop(pdb.phrase_array(tokens), slope, true)
+          );
+        END;
+        $function$;
+      $create_function$, slop_schema);
+    ELSE
+      EXECUTE $create_function$
+        CREATE OR REPLACE FUNCTION public.pinyin_initials_phrase(
+          value text,
+          slope integer DEFAULT NULL
+        )
+        RETURNS pdb.query
+        LANGUAGE plpgsql
+        STABLE
+        PARALLEL SAFE
+        AS $function$
+        BEGIN
+          RAISE EXCEPTION
+            'public.pinyin_initials_phrase requires native phrase APIs; upgrade pg_search and reinstall or upgrade pg_pinyin'
+            USING ERRCODE = '0A000';
+        END;
+        $function$;
+      $create_function$;
+    END IF;
+  ELSE
+    EXECUTE $create_function$
+      CREATE OR REPLACE FUNCTION public.pinyin_initials_phrase(
+        value text,
+        slope integer DEFAULT NULL
+      )
+      RETURNS text
+      LANGUAGE plpgsql
+      STABLE
+      PARALLEL SAFE
+      AS $function$
+      BEGIN
+        RAISE EXCEPTION
+          'public.pinyin_initials_phrase requires CREATE EXTENSION pg_search before CREATE EXTENSION pg_pinyin';
+      END;
+      $function$;
+    $create_function$;
+  END IF;
+END;
+$pinyin_initials_phrase$;
+        "#,
+        name = "pinyin_initials_phrase_pg_search_helper",
+        requires = [pinyin_initials_query_tokens]
+    );
+
     #[cfg(any(test, feature = "pg_test"))]
     #[pg_schema]
     mod tests {
@@ -1720,9 +2818,7 @@ $pinyin_native_phrase$;
 
         fn seed_minimal_data() {
             Spi::run(
-                "TRUNCATE TABLE pinyin.pinyin_mapping; \
-                 TRUNCATE TABLE pinyin.pinyin_token; \
-                 TRUNCATE TABLE pinyin.pinyin_words;",
+                "TRUNCATE TABLE pinyin.pinyin_mapping, pinyin.pinyin_token, pinyin.pinyin_words;",
             )
             .expect("failed to truncate dictionary tables");
 
@@ -2002,6 +3098,114 @@ $pinyin_native_phrase$;
                     .expect("no row returned");
 
             assert_eq!(missing_suffix_word, base_word);
+        }
+
+        #[pg_test]
+        fn test_frozen_fast_path_and_live_fallback() {
+            Spi::run(
+                "LOCK TABLE pinyin.pinyin_mapping, pinyin.pinyin_token, pinyin.pinyin_words IN SHARE ROW EXCLUSIVE MODE",
+            )
+            .expect("lock failed");
+            let frozen_before =
+                Spi::get_one::<bool>("SELECT frozen_active FROM public.pinyin_dictionary_status()")
+                    .expect("SPI failed")
+                    .expect("no row");
+            assert!(frozen_before);
+
+            let initial =
+                Spi::get_one::<String>("SELECT public.pinyin_word_romanize('莞城负载均衡')")
+                    .expect("SPI failed")
+                    .expect("no row");
+            assert_eq!(initial, "guan cheng fu zai jun heng");
+
+            Spi::run("UPDATE pinyin.pinyin_words SET pinyin = 'custom guan' WHERE word = '莞城'")
+                .expect("update failed");
+            let frozen_after =
+                Spi::get_one::<bool>("SELECT frozen_active FROM public.pinyin_dictionary_status()")
+                    .expect("SPI failed")
+                    .expect("no row");
+            assert!(!frozen_after);
+
+            let custom = Spi::get_one::<String>("SELECT public.pinyin_word_romanize('莞城')")
+                .expect("SPI failed")
+                .expect("no row");
+            assert_eq!(custom, "custom guan");
+        }
+
+        #[pg_test]
+        fn test_english_initials_and_filtered_sql_functions() {
+            let stem = Spi::get_one::<String>("SELECT public.pinyin_english_stem('Databases')")
+                .expect("SPI failed")
+                .expect("no row");
+            assert_eq!(stem, "databas");
+
+            let mixed = Spi::get_one::<String>(
+                "SELECT public.pinyin_word_romanize_english('PostgreSQL’s Café 银行 running')",
+            )
+            .expect("SPI failed")
+            .expect("no row");
+            assert_eq!(mixed, "postgresql cafe yin hang run");
+
+            let initials =
+                Spi::get_one::<String>("SELECT public.pinyin_initials('中国银行行长ABC')")
+                    .expect("SPI failed")
+                    .expect("no row");
+            assert_eq!(initials, "z g y h h z a");
+
+            let filtered = Spi::get_one::<String>(
+                "SELECT public.pinyin_word_romanize_filtered('中国银行的信用卡方案')",
+            )
+            .expect("SPI failed")
+            .expect("no row");
+            assert_eq!(filtered, "zhong guo yin hang xin yong ka fang an");
+
+            let protected_short =
+                Spi::get_one::<String>("SELECT public.pinyin_word_romanize_filtered('我的银行')")
+                    .expect("SPI failed")
+                    .expect("no row");
+            assert_eq!(protected_short, "wo de yin hang");
+        }
+
+        #[pg_test]
+        fn test_dictionary_upgrade_and_suffix_reconciliation() {
+            Spi::run(
+                "LOCK TABLE pinyin.pinyin_mapping, pinyin.pinyin_token, pinyin.pinyin_words IN SHARE ROW EXCLUSIVE MODE",
+            )
+            .expect("lock failed");
+            Spi::run("DELETE FROM pinyin.pinyin_words WHERE word = '莞城'").expect("delete failed");
+            Spi::run("INSERT INTO pinyin.pinyin_words (word, pinyin) VALUES ('自定义词条', 'zi ding yi ci tiao')")
+                .expect("insert custom failed");
+            Spi::run(
+                "CREATE TABLE pinyin.pinyin_words_reconcile (word text PRIMARY KEY, pinyin text NOT NULL); \
+                 INSERT INTO pinyin.pinyin_words_reconcile VALUES ('银行', 'yin hang'), ('自定义词条', 'override reading');",
+            )
+            .expect("create suffix failed");
+
+            let inserted = Spi::get_one::<i64>(
+                "SELECT inserted_rows FROM public.pinyin_upgrade_dictionary('merge') WHERE table_name = 'pinyin_words'",
+            )
+            .expect("SPI failed")
+            .expect("no row");
+            assert_eq!(inserted, 1);
+
+            let preserved =
+                Spi::get_one::<String>("SELECT public.pinyin_word_romanize('自定义词条')")
+                    .expect("SPI failed")
+                    .expect("no row");
+            assert_eq!(preserved, "zi ding yi ci tiao");
+
+            let pruned = Spi::get_one::<i64>(
+                "SELECT pruned_rows FROM public.pinyin_reconcile_suffix_dictionary('reconcile', true) WHERE table_name = 'pinyin_words_reconcile'",
+            )
+            .expect("SPI failed")
+            .expect("no row");
+            assert_eq!(pruned, 1);
+
+            let remaining =
+                Spi::get_one::<i64>("SELECT count(*) FROM pinyin.pinyin_words_reconcile")
+                    .expect("SPI failed")
+                    .expect("no row");
+            assert_eq!(remaining, 1);
         }
     }
 }

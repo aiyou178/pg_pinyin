@@ -193,7 +193,7 @@ SELECT is(public.pinyin_regex_phrase_mode('ang','auto')::text,pdb.term('ang')::t
 SELECT is(public.pinyin_regex_phrase_mode('xi ang','auto')::text,
           pdb.phrase_array(ARRAY['xi','ang'])::text,'confident full phrase uses native phrase_array');
 SELECT is(public.pinyin_regex_phrase_mode('xi1 an1','auto',2)::text,
-          paradedb.slop_to_query(paradedb.query_to_slop(pdb.phrase_array(ARRAY['xi','an']),2,true))::text,
+          pdb.slop_to_query(pdb.query_to_slop(pdb.phrase_array(ARRAY['xi','an']),2,true))::text,
           'explicit complete tones permit native positive slop');
 SELECT is(public.pinyin_regex_phrase_mode('xi a','auto')::text,
           pdb.phrase_prefix(ARRAY['xi','a'],16384)::text,

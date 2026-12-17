@@ -41,38 +41,33 @@ jobs:
           cargo fmt --check
           cargo check --lib --no-default-features --locked
           cargo check --bin benchmark_pinyin_regex_phrase --no-default-features --locked
+          cargo check --bin benchmark_dict_lookup --no-default-features --locked
           cargo test --lib --no-default-features --locked
 
   postgres-tests:
     name: PG${{ matrix.pg_major }} (${{ matrix.arch }})
     env:
-      PG_SEARCH_VERSION: '0.27.0'
+      PG_SEARCH_VERSION: '0.28.1'
     strategy:
       fail-fast: false
       matrix:
         include:
           - pg_major: '15'
-            base_image: postgres:15.20-trixie
             arch: amd64
             runner: ubuntu-24.04
           - pg_major: '15'
-            base_image: postgres:15.20-trixie
             arch: arm64
             runner: ubuntu-24.04-arm
           - pg_major: '16'
-            base_image: postgres:16.16-trixie
             arch: amd64
             runner: ubuntu-24.04
           - pg_major: '16'
-            base_image: postgres:16.16-trixie
             arch: arm64
             runner: ubuntu-24.04-arm
           - pg_major: '17'
-            base_image: postgres:17.12-trixie
             arch: amd64
             runner: ubuntu-24.04
           - pg_major: '17'
-            base_image: postgres:17.12-trixie
             arch: arm64
             runner: ubuntu-24.04-arm
           - pg_major: '18'
@@ -82,11 +77,9 @@ jobs:
             arch: arm64
             runner: ubuntu-24.04-arm
           - pg_major: '19'
-            base_image: postgres:19.0-trixie
             arch: amd64
             runner: ubuntu-24.04
           - pg_major: '19'
-            base_image: postgres:19.0-trixie
             arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
@@ -98,16 +91,12 @@ jobs:
 
       - name: Build test image
         run: |
-          if [[ '${{ matrix.pg_major }}' == '18' ]]; then
-            dockerfile=docker/Dockerfile.test-trixie
-            build_args=(--build-arg "BASE_IMAGE=paradedb/paradedb:${PG_SEARCH_VERSION}-pg18"
-                        --build-arg "PG_SEARCH_VERSION=$PG_SEARCH_VERSION")
-          else
-            dockerfile=docker/Dockerfile.test-core-trixie
-            build_args=(--build-arg 'BASE_IMAGE=${{ matrix.base_image }}'
-                        --build-arg 'TARGET_PG_MAJOR=${{ matrix.pg_major }}')
-          fi
-          docker build "${build_args[@]}" -f "$dockerfile" -t pg-pinyin-test:ci .
+          docker build \
+            --build-arg "TARGET_PG_MAJOR=${{ matrix.pg_major }}" \
+            --build-arg "PG_SEARCH_VERSION=$PG_SEARCH_VERSION" \
+            --build-arg "BASE_IMAGE=paradedb/paradedb:${PG_SEARCH_VERSION}-pg${{ matrix.pg_major }}" \
+            -f docker/Dockerfile.test-trixie \
+            -t pg-pinyin-test:ci .
 
       - name: Start test container
         run: |
@@ -138,21 +127,15 @@ jobs:
           cargo pgrx init "--pg${PG_MAJOR}=$PG_CONFIG"
           cargo pgrx test "pg${PG_MAJOR}" --release --features pg_test --no-default-features \
             --runas postgres --pgdata /tmp/pg-pinyin-tests
-          PG_PINYIN_BUILD_RELEASE=1 bash test/prepare_upgrade.sh
+          PG_PINYIN_BUILD_RELEASE=1 bash test/prepare_upgrade.sh v0.0.8
+          PG_PINYIN_BUILD_RELEASE=1 bash test/prepare_upgrade.sh v0.0.10
           cargo pgrx install -v --release --features "pg${PG_MAJOR}" --no-default-features --pg-config "$PG_CONFIG"
           cp pg_pinyin--*--*.sql "$("$PG_CONFIG" --sharedir)/extension/"
-          if [[ "$PG_MAJOR" == '18' ]]; then
-            psql "$PGURL" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_search CASCADE;'
-            test "$(psql "$PGURL" -Atc "SELECT extversion FROM pg_extension WHERE extname='pg_search'")" = "$PG_SEARCH_VERSION"
-            export PG_LOADER_TESTS=1
-          fi
-          TEST_UPGRADE_DSN="$PGURL" python3 -m unittest discover -s test -p 'test_*.py'
+          psql "$PGURL" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_search CASCADE;'
+          test "$(psql "$PGURL" -Atc "SELECT extversion FROM pg_extension WHERE extname='pg_search'")" = "$PG_SEARCH_VERSION"
+          PG_LOADER_TESTS=1 TEST_UPGRADE_DSN="$PGURL" python3 -m unittest discover -s test -p 'test_*.py'
           psql "$PGURL" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_pinyin;'
-          if [[ "$PG_MAJOR" == '18' ]]; then
-            ./test/pgtap/run.sh
-          else
-            pg_prove --dbname "$PGURL" test/pgtap/01_pinyin.sql test/pgtap/02_pg_pinyin_extension.sql test/pgtap/04_parallel_read_only.sql test/pgtap/10_remediation_core.sql
-          fi
+          ./test/pgtap/run.sh
           BASH
 
       - name: Consume dynamic conversion and parser benchmark outputs

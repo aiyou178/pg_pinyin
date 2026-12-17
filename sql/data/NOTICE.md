@@ -9,6 +9,9 @@ Phrase readings and manual corrections come from
 Their repository MIT notices are retained in the pinned submodules. Their READMEs
 also identify original data contributors and upstream sources; the repository
 license is not a blanket clearance for every upstream dataset.
+Additional MIT-licensed curated polyphone place, surname, and technical domain
+phrases live in `scripts/data/domain_polyphones.txt` and are reconciled through
+`scripts/data/sources.lock.json`.
 
 The imported `cc_cedict.txt` is a syllable-preserving extract of **CC-CEDICT**,
 created by CC-CEDICT contributors, published by MDBG, and extracted by

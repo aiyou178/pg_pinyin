@@ -1568,6 +1568,7 @@
 万众一心,wan zhong yi xin
 万位,wan wei
 万俟,mo qi
+万俟卨,mo qi xie
 万儿八千,wan er ba qian
 万元户,wan yuan hu
 万全,wan quan
@@ -3212,6 +3213,7 @@
 下车作威,xia che zuo wei
 下车泣罪,xia che qi zui
 下载,xia zai
+下载量,xia zai liang
 下辈,xia bei
 下辈子,xia bei zi
 下辖,xia xia
@@ -7891,6 +7893,7 @@
 主辦國,zhu ban guo
 主辦權,zhu ban quan
 主销,zhu xiao
+主键冲突,zhu jian chong tu
 主队,zhu dui
 主隊,zhu dui
 主音,zhu yin
@@ -8438,6 +8441,7 @@
 乐福鞋,le fu xie
 乐章,yue zhang
 乐经,yue jing
+乐羊,yue yang
 乐羊羊,le yang yang
 乐而不厌,le er bu yan
 乐而不淫,le er bu yin
@@ -8470,8 +8474,8 @@
 乐都,le du
 乐都县,le du xian
 乐队,yue dui
-乐陵,le ling
-乐陵市,le ling shi
+乐陵,la ling
+乐陵市,la ling shi
 乐陶陶,le tao tao
 乐音,yue yin
 乐颠了馅,le dian le xian
@@ -9478,6 +9482,7 @@
 事务所,shi wu suo
 事务所律师,shi wu suo lv shi
 事务繁忙,shi wu fan mang
+事务隔离,shi wu ge li
 事势,shi shi
 事務,shi wu
 事務律師,shi wu lv shi
@@ -12142,6 +12147,7 @@
 仇敌,chou di
 仇敵,chou di
 仇杀,chou sha
+仇英,qiu ying
 仇视,chou shi
 仇隙,chou xi
 仇雠,chou chou
@@ -13213,6 +13219,7 @@
 任所,ren suo
 任教,ren jiao
 任期,ren qi
+任正非,ren zheng fei
 任气,ren qi
 任氣,ren qi
 任用,ren yong
@@ -16983,6 +16990,7 @@
 倒挂,dao gua
 倒挂金钟,dao gua jin zhong
 倒换,dao huan
+倒排索引,dao pai suo yin
 倒掛,dao gua
 倒接,dao jie
 倒插,dao cha
@@ -25315,6 +25323,7 @@
 分设,fen she
 分诉,fen su
 分词,fen ci
+分词器,fen ci qi
 分说,fen shuo
 分貝,fen bei
 分賬,fen zhang
@@ -29986,6 +29995,7 @@
 区政府,qu zheng fu
 区旗,qu qi
 区段,qu duan
+区永权,ou yong quan
 区画,qu hua
 区码,qu ma
 区议会,qu yi hui
@@ -31238,6 +31248,7 @@
 单班课,dan ban ke
 单瓣,dan ban
 单用,dan yong
+单田芳,shan tian fang
 单瘫,dan tan
 单盲,dan mang
 单相,dan xiang
@@ -33286,6 +33297,7 @@
 厢型车,xiang xing che
 厢式车,xiang shi che
 厢房,xiang fang
+厦大,xia da
 厦门,xia men
 厦门大学,xia men da xue
 厦门市,xia men shi
@@ -33453,6 +33465,7 @@
 参政权,can zheng quan
 参政议政,can zheng yi zheng
 参数,can shu
+参数调优,can shu tiao you
 参杂,can za
 参校,can jiao
 参检,can jian
@@ -35684,6 +35697,7 @@
 只讀,zhi du
 只说不做,zhi shuo bu zuo
 只读,zhi du
+只读事务,zhi du shi wu
 只读存储器,zhi du cun chu qi
 只身,zhi shen
 只身一人,zhi shen yi ren
@@ -35931,6 +35945,7 @@
 可擴展標記語言,ke kuo zhan biao ji yu yan
 可支付性,ke zhi fu xing
 可支配收入,ke zhi pei shou ru
+可敦,ke dun
 可敬,ke jing
 可数,ke shu
 可数名词,ke shu ming ci
@@ -38203,6 +38218,7 @@
 向量代數,xiang liang dai shu
 向量图形,xiang liang tu xing
 向量圖形,xiang liang tu xing
+向量检索,xiang liang jian suo
 向量积,xiang liang ji
 向量積,xiang liang ji
 向量空间,xiang liang kong jian
@@ -39405,6 +39421,7 @@
 呼天钥地,hu tian yao di
 呼幺喝六,hu yao he liu
 呼应,hu ying
+呼延,hu yan
 呼弄,hu nong
 呼應,hu ying
 呼扇,hu shan
@@ -42984,6 +43001,7 @@
 回访,hui fang
 回话,hui hua
 回请,hui qing
+回调,hui diao
 回调函数,hui diao han shu
 回购,hui gou
 回跌,hui die
@@ -65147,6 +65165,7 @@
 并力,bing li
 并卷机,bing juan ji
 并发,bing fa
+并发控制,bing fa kong zhi
 并发症,bing fa zheng
 并口,bing kou
 并合,bing he
@@ -65183,6 +65202,7 @@
 并行,bing xing
 并行不悖,bing xing bu bei
 并行口,bing xing kou
+并行扫描,bing xing sao miao
 并行程序,bing xing cheng xu
 并行计算,bing xing ji suan
 并购,bing gou
@@ -87728,6 +87748,7 @@
 方法學,fang fa xue
 方法論,fang fa lun
 方法论,fang fa lun
+方法重载,fang fa chong zai
 方滋未艾,fang zi wei ai
 方物,fang wu
 方知,fang zhi
@@ -94000,6 +94021,7 @@
 朴拙,pu zhuo
 朴斫之材,pu zhuo zhi cai
 朴智星,piao zhi xing
+朴树,pu shu
 朴槿惠,piao jin hui
 朴次茅斯,pu ci mao si
 朴正熙,piao zheng xi
@@ -96390,6 +96412,7 @@
 查帐,cha zhang
 查帳,cha zhang
 查德,cha de
+查慎行,zha shen xing
 查戈斯群岛,cha ge si qun dao
 查戈斯群島,cha ge si qun dao
 查房,cha fang
@@ -96427,6 +96450,7 @@
 查缉,cha ji
 查缴,cha jiao
 查考,cha kao
+查良镛,zha liang yong
 查获,cha huo
 查處,cha chu
 查覈,cha he
@@ -96965,6 +96989,7 @@
 校驗,jiao yan
 校驗碼,jiao yan ma
 校验,jiao yan
+校验和,jiao yan he
 校验码,jiao yan ma
 栩栩,xu xu
 栩栩如生,xu xu ru sheng
@@ -125449,6 +125474,7 @@
 盖兹,gai zi
 盖印,gai yin
 盖县,gai xian
+盖叫天,ge jiao tian
 盖台广告,gai tai guang gao
 盖头,gai tou
 盖头换面,gai tou huan mian
@@ -131252,6 +131278,7 @@
 种实,zhong shi
 种属,zhong shu
 种差,zhong cha
+种师道,chong shi dao
 种族,zhong zu
 种族中心主义,zhong zu zhong xin zhu yi
 种族主义,zhong zu zhu yi
@@ -138032,6 +138059,7 @@
 繁衍,fan yan
 繁複,fan fu
 繁重,fan zhong
+繁钦,po qin
 繁闹,fan nao
 繁难,fan nan
 繁雜,fan za
@@ -138738,6 +138766,7 @@
 纪念邮票,ji nian you piao
 纪念馆,ji nian guan
 纪昀,ji yun
+纪晓岚,ji xiao lan
 纪检,ji jian
 纪纲,ji gang
 纪纲人论,ji gang ren lun
@@ -140578,6 +140607,7 @@
 缪思,miu si
 缪斯,miu si
 缪种流传,miu zhong liu chuan
+缪荃孙,miao quan sun
 缫丝厂,sao si chang
 缬氨酸,xie an suan
 缬草,xie cao
@@ -149775,6 +149805,7 @@
 茉莉花茶,mo li hua cha
 茉莉菊酯,mo li ju zhi
 茌平,chi ping
+茌平区,chi ping qu
 茌平县,chi ping xian
 茌平縣,chi ping xian
 茎干,jing gan
@@ -150471,6 +150502,8 @@
 莜麥菜,you mai cai
 莜麦,you mai
 莜麦菜,you mai cai
+莞城,guan cheng
+莞城区,guan cheng qu
 莞尔,wan er
 莞尔一笑,wan er yi xiao
 莞尔而笑,wan er er xiao
@@ -155017,6 +155050,7 @@
 行箧,xing qie
 行篋,xing qie
 行經,xing jing
+行级锁,hang ji suo
 行经,xing jing
 行署,xing shu
 行者,xing zhe
@@ -155092,6 +155126,7 @@
 行针步线,xing zhen bu xian
 行销,xing xiao
 行销诉求,xing xiao su qiu
+行锁,hang suo
 行長,hang zhang
 行长,hang zhang
 行間,hang jian
@@ -155612,6 +155647,7 @@
 表里相济,biao li xiang ji
 表里相符,biao li xiang fu
 表针,biao zhen
+表锁,biao suo
 表露,biao lu
 表露无遗,biao lu wu yi
 表面,biao mian
@@ -157855,6 +157891,7 @@
 解厄,jie e
 解压,jie ya
 解压缩,jie ya suo
+解县,xie xian
 解发佯狂,jie fa yang kuang
 解吸,jie xi
 解和,jie he
@@ -157873,6 +157910,8 @@
 解寒,jie han
 解封,jie feng
 解小手,jie xiao shou
+解州,xie zhou
+解州镇,xie zhou zhen
 解差,jie chai
 解廌,xie zhi
 解开,jie kai
@@ -157975,6 +158014,7 @@
 解纷排难,jie fen pai nan
 解绑,jie bang
 解缆,jie lan
+解缙,xie jin
 解耦,jie ou
 解职,jie zhi
 解聘,jie pin
@@ -161666,6 +161706,7 @@
 调价,tiao jia
 调任,diao ren
 调休,tiao xiu
+调优,tiao you
 调侃,tiao kan
 调值,diao zhi
 调停,tiao ting
@@ -161723,6 +161764,7 @@
 调干生,diao gan sheng
 调度,diao du
 调度员,diao du yuan
+调度器,diao du qi
 调弄,tiao nong
 调式,diao shi
 调弦品竹,diao xian pin zhu
@@ -163552,6 +163594,7 @@
 负责人,fu ze ren
 负责任,fu ze ren
 负载,fu zai
+负载均衡,fu zai jun heng
 负重,fu zhong
 负重吞污,fu zhong tun wu
 负重含污,fu zhong han wu
@@ -166715,6 +166758,7 @@
 身板儿,shen ban er
 身板兒,shen ban er
 身段,shen duan
+身毒,yuan du
 身法,shen fa
 身為,shen wei
 身着,shen zhuo
@@ -169346,6 +169390,7 @@
 运算方法,yun suan fang fa
 运算法则,yun suan fa ze
 运算环境,yun suan huan jing
+运算符重载,yun suan fu chong zai
 运能,yun neng
 运脚,yun jiao
 运营,yun ying
@@ -170742,6 +170787,7 @@
 逃难,tao nan
 逃離,tao li
 逃難,tao nan
+逄萌,pang meng
 逆产,ni chan
 逆伦,ni lun
 逆來順受,ni lai shun shou
@@ -175245,6 +175291,7 @@
 重身子,zhong shen zi
 重載,chong zai
 重载,zhong zai
+重载函数,chong zai han shu
 重辣,zhong la
 重辦,zhong ban
 重農,zhong nong
@@ -178579,6 +178626,7 @@
 长久之计,chang jiu zhi ji
 长乐,chang le
 长乐公主,chang le gong zhu
+长乐区,chang le qu
 长乐市,chang le shi
 长乐未央,chang le wei yang
 长于,chang yu
@@ -178926,6 +178974,7 @@
 长队,chang dui
 长阳县,chang yang xian
 长阳土家族自治县,chang yang tu jia zu zi zhi xian
+长隆,chang long
 长随,chang sui
 长青,chang qing
 长靴,chang xue

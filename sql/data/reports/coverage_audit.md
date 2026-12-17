@@ -14,8 +14,8 @@ Baseline CSV SHA-256: `c296b883c47b61ab8e6cfa051ba8e4f9456704f9408d383d0462e4294
 | Missing from initial P0 | 64,091 |
 | Restored, same normalized sequence | 61,868 |
 | Restored, changed normalized sequence | 2,223 |
-| Final dictionary | 196,188 |
-| New relative to baseline | 38,486 |
+| Final dictionary | 196,237 |
+| New relative to baseline | 38,535 |
 | Baseline keys still missing | 0 |
 | Initial P0 keys still missing | 0 |
 
